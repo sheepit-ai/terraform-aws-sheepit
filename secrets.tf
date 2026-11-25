@@ -35,4 +35,9 @@ locals {
   # ECS `secrets` arrays, sorted by name so a plan never shows a reorder as a change.
   api_secrets     = [for k in sort(keys(local.api_secret_arns)) : { name = k, valueFrom = local.api_secret_arns[k] }]
   migrate_secrets = [for k in sort(keys(local.migrate_secret_arns)) : { name = k, valueFrom = local.migrate_secret_arns[k] }]
+
+  # The one-off api-image task (ops.tf) gets the two connection strings and nothing else: the
+  # api scripts it runs read only these. Both are already in api_secret_arns, so the execution
+  # role reads nothing new.
+  ops_api_secrets = [for k in ["DATABASE_URL", "DATABASE_URL_BYPASS_RLS"] : { name = k, valueFrom = local.api_secret_arns[k] }]
 }

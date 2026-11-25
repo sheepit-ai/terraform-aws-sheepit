@@ -1,7 +1,9 @@
 # Two roles, created only when not supplied:
 #   execution role — what the ECS agent needs to START a task: pull images, write logs, resolve
 #                    the listed secrets (and decrypt them with kms_key_arn). Nothing else.
-#   task role      — what the running application may call. Empty: a BYOC install calls no AWS API.
+#   task role      — what the running application may call. Empty unless symbol_storage_bucket_arn
+#                    is set: then S3 object access under symbol_storage_key_prefix, and the KMS key
+#                    when symbol_storage_kms_key_arn is set. Nothing else.
 # Every created role honours permissions_boundary_arn, role_name_prefix and iam_role_path.
 
 data "aws_partition" "current" {}
@@ -133,6 +135,54 @@ locals {
     ]
   })
 
+  # What the API's S3 storage adapter calls: Put/Get/Head object and
+  # multipart upload (s3:PutObject; Head is s3:GetObject), DeleteObject(s) (s3:DeleteObject), the
+  # abort of a failed multipart upload, and ListObjectsV2 for prefix deletes. Presigned URLs act
+  # with this role's permissions, so they need nothing extra.
+  #
+  # ListBucket is on the bucket, NOT conditioned on s3:prefix, on purpose. S3 answers a GET or
+  # HEAD of a missing key with 404 only when the caller may list the bucket, and with 403
+  # otherwise; the adapter reads 403 as "denied" and 404 as "absent", and a missing object must
+  # read as absent (upload replay, expiry, healing a lost file). Whether a prefix-conditioned
+  # grant still yields 404 is not documented, so the module does not rely on it. The cost is
+  # that the role can list key NAMES outside the prefix; object access stays prefix-scoped. A
+  # platform that accepts the 403 risk passes its own role in task_role_arn.
+  symbol_storage_statements = concat(
+    [for st in [
+      {
+        Sid    = "SymbolObjects"
+        Effect = "Allow"
+        Action = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:AbortMultipartUpload"]
+        # The conditional only keeps the template from interpolating null; the statement is
+        # dropped by the filter below when there is no bucket.
+        Resource = [var.symbol_storage_bucket_arn == null ? "" : "${var.symbol_storage_bucket_arn}/${var.symbol_storage_key_prefix}*"]
+      },
+      {
+        Sid      = "SymbolBucketList"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = [var.symbol_storage_bucket_arn]
+      },
+    ] : st if var.symbol_storage_bucket_arn != null],
+    [for st in [
+      {
+        Sid      = "SymbolKmsViaS3"
+        Effect   = "Allow"
+        Action   = ["kms:GenerateDataKey", "kms:Decrypt"]
+        Resource = [var.symbol_storage_kms_key_arn]
+        # Only when S3 calls KMS on the role's behalf, in the symbol bucket's region.
+        Condition = {
+          StringEquals = { "kms:ViaService" = "s3.${local.symbol_region}.${data.aws_partition.current.dns_suffix}" }
+        }
+      },
+    ] : st if var.symbol_storage_bucket_arn != null && var.symbol_storage_kms_key_arn != null],
+  )
+
+  task_policy_json = length(local.symbol_storage_statements) == 0 ? null : jsonencode({
+    Version   = "2012-10-17"
+    Statement = local.symbol_storage_statements
+  })
+
   execution_role_arn = local.create_execution_role ? aws_iam_role.execution[0].arn : var.execution_role_arn
   task_role_arn      = local.create_task_role ? aws_iam_role.task[0].arn : var.task_role_arn
 }
@@ -163,4 +213,12 @@ resource "aws_iam_role" "task" {
   permissions_boundary = var.permissions_boundary_arn
   assume_role_policy   = local.task_trust_policy
   tags                 = var.tags
+}
+
+resource "aws_iam_role_policy" "task_symbol_storage" {
+  count = local.create_task_role && var.symbol_storage_bucket_arn != null ? 1 : 0
+
+  name   = "sheepit-symbol-storage"
+  role   = aws_iam_role.task[0].id
+  policy = local.task_policy_json
 }

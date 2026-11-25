@@ -48,10 +48,53 @@ output "execution_role_policy_json" {
   value       = local.execution_policy_json
 }
 
+output "task_role_policy_json" {
+  description = "The least-privilege policy the task role needs for symbol_storage_bucket_arn, or null without one. Attach it yourself when you supply task_role_arn."
+  value       = local.task_policy_json
+}
+
 output "database_url_formats" {
   description = "The exact connection-string shape each database secret must hold. Replace <...> with the real value, percent-encoding any character a URL reserves."
   value = {
     database_url            = "postgresql://goatech_app_login:<POSTGRES_APP_PASSWORD>@${var.db_host}:${var.db_port}/${var.db_name}?sslmode=verify-full&sslrootcert=${local.ca_file}"
     database_url_bypass_rls = "postgresql://<owner user>:<owner password>@${var.db_host}:${var.db_port}/${var.db_name}?sslmode=verify-full&sslrootcert=${local.ca_file}"
+  }
+}
+
+output "ops_task_definition_arn" {
+  description = "Full ARN, revision included, of the one-off migrate-image task definition: install-admin and the other sheepit-migrate scripts. Container name: migrate."
+  value       = aws_ecs_task_definition.ops["migrate"].arn
+}
+
+output "ops_api_task_definition_arn" {
+  description = "Full ARN, revision included, of the one-off api-image task definition: the api image's scripts, such as the crash-regroup dry run. Container name: script."
+  value       = aws_ecs_task_definition.ops["api"].arn
+}
+
+output "ops_run_task" {
+  description = "Everything `aws ecs run-task` needs to start a one-off operator task (README \"One-off operator tasks\")."
+  value = {
+    cluster                = var.ecs_cluster
+    capacity_provider_name = var.capacity_provider_name
+    # The value of --network-configuration, as JSON.
+    network_configuration = jsonencode({
+      awsvpcConfiguration = {
+        subnets        = var.subnet_ids
+        securityGroups = var.security_group_ids
+      }
+    })
+    log_group_name = local.log_group_name
+    migrate = {
+      family              = aws_ecs_task_definition.ops["migrate"].family
+      task_definition_arn = aws_ecs_task_definition.ops["migrate"].arn
+      container           = "migrate"
+      log_stream_prefix   = "ops/migrate/"
+    }
+    api = {
+      family              = aws_ecs_task_definition.ops["api"].family
+      task_definition_arn = aws_ecs_task_definition.ops["api"].arn
+      container           = "script"
+      log_stream_prefix   = "ops/script/"
+    }
   }
 }

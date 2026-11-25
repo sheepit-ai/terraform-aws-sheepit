@@ -18,6 +18,8 @@ locals {
   sdk_health_check_path = "/_sheepit/proxy-health"
   create_sdk            = var.sdk_listener_arn != null
   drain_seconds         = ceil(var.shutdown_drain_delay_ms / 1000)
+  dashboard_port        = 8080
+  sdk_port              = 8081
 }
 
 # How the client address reaches the proxy depends on the load balancer's
@@ -60,7 +62,7 @@ locals {
 
 resource "aws_lb_target_group" "dashboard" {
   name                 = "${var.name_prefix}-dashboard"
-  port                 = 8080
+  port                 = local.dashboard_port
   protocol             = "HTTP"
   target_type          = "ip"
   vpc_id               = var.vpc_id
@@ -69,7 +71,7 @@ resource "aws_lb_target_group" "dashboard" {
   health_check {
     enabled             = true
     path                = local.health_check_path
-    port                = "traffic-port"
+    port                = tostring(local.dashboard_port)
     protocol            = "HTTP"
     matcher             = "200"
     interval            = 10
@@ -96,7 +98,7 @@ resource "aws_lb_target_group" "sdk" {
   count = local.create_sdk ? 1 : 0
 
   name                 = "${var.name_prefix}-sdk"
-  port                 = 8081
+  port                 = local.sdk_port
   protocol             = "HTTP"
   target_type          = "ip"
   vpc_id               = var.vpc_id
@@ -105,7 +107,7 @@ resource "aws_lb_target_group" "sdk" {
   health_check {
     enabled             = true
     path                = local.sdk_health_check_path
-    port                = "traffic-port"
+    port                = tostring(local.sdk_port)
     protocol            = "HTTP"
     matcher             = "200"
     interval            = 10

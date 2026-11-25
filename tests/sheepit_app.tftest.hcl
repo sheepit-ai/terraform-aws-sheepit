@@ -6,7 +6,8 @@
 mock_provider "aws" {
   mock_data "aws_partition" {
     defaults = {
-      partition = "aws"
+      partition  = "aws"
+      dns_suffix = "amazonaws.com"
     }
   }
   mock_data "aws_caller_identity" {
@@ -223,6 +224,13 @@ run "defaults" {
   }
 
   assert {
+    condition = [
+      for c in jsondecode(aws_ecs_task_definition.edge.container_definitions) : { for e in try(c.environment, []) : e.name => e.value } if c.name == "migrate"
+    ][0]["SHEEPIT_RUNTIME"] == "ecs"
+    error_message = "migrate must carry SHEEPIT_RUNTIME=ecs, which switches on its ineligible-release refusal"
+  }
+
+  assert {
     condition = !contains(flatten([
       for c in jsondecode(aws_ecs_task_definition.edge.container_definitions) : [for e in try(c.environment, []) : e.name]
     ]), "SHEEPIT_MAINTENANCE_ACK")
@@ -230,12 +238,12 @@ run "defaults" {
   }
 
   assert {
-    condition     = aws_lb_target_group.dashboard.health_check[0].path == "/api/health/serving" && aws_lb_target_group.dashboard.health_check[0].port == "traffic-port" && aws_lb_target_group.dashboard.port == 8080
+    condition     = aws_lb_target_group.dashboard.health_check[0].path == "/api/health/serving" && aws_lb_target_group.dashboard.health_check[0].port == "8080" && aws_lb_target_group.dashboard.port == 8080
     error_message = "dashboard target group: proxy 8080, health /api/health/serving"
   }
 
   assert {
-    condition     = aws_lb_target_group.sdk[0].health_check[0].path == "/_sheepit/proxy-health" && aws_lb_target_group.sdk[0].health_check[0].port == "traffic-port" && aws_lb_target_group.sdk[0].port == 8081
+    condition     = aws_lb_target_group.sdk[0].health_check[0].path == "/_sheepit/proxy-health" && aws_lb_target_group.sdk[0].health_check[0].port == "8081" && aws_lb_target_group.sdk[0].port == 8081
     error_message = "SDK target group: proxy 8081, health /_sheepit/proxy-health on 8081 itself (a public SDK load balancer must never need 8080)"
   }
 
@@ -341,8 +349,10 @@ run "digests_pin_images" {
 
   variables {
     image_digests = {
-      api   = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
-      proxy = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+      api     = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      proxy   = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+      web     = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+      migrate = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
     }
   }
 
@@ -350,14 +360,262 @@ run "digests_pin_images" {
     condition = {
       for c in jsondecode(aws_ecs_task_definition.edge.container_definitions) : c.name => c.image
       } == {
-      "postgres-ca" = "registry.example.invalid/mirror/sheepit-migrate:0.6.0"
-      "migrate"     = "registry.example.invalid/mirror/sheepit-migrate:0.6.0"
+      "postgres-ca" = "registry.example.invalid/mirror/sheepit-migrate@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+      "migrate"     = "registry.example.invalid/mirror/sheepit-migrate@sha256:4444444444444444444444444444444444444444444444444444444444444444"
       "api"         = "registry.example.invalid/mirror/sheepit-api@sha256:1111111111111111111111111111111111111111111111111111111111111111"
-      "web"         = "registry.example.invalid/mirror/sheepit-web-byoc:0.6.0"
+      "web"         = "registry.example.invalid/mirror/sheepit-web-byoc@sha256:3333333333333333333333333333333333333333333333333333333333333333"
       "proxy"       = "registry.example.invalid/mirror/sheepit-proxy@sha256:2222222222222222222222222222222222222222222222222222222222222222"
     }
-    error_message = "a digest replaces the tag for exactly that image"
+    error_message = "each digest replaces the tag for its own image"
   }
+
+  assert {
+    condition = {
+      for k, td in aws_ecs_task_definition.ops : k => { for c in jsondecode(td.container_definitions) : c.name => c.image }
+      } == {
+      migrate = {
+        "postgres-ca" = "registry.example.invalid/mirror/sheepit-migrate@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+        "migrate"     = "registry.example.invalid/mirror/sheepit-migrate@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+      }
+      api = {
+        "postgres-ca" = "registry.example.invalid/mirror/sheepit-migrate@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+        "script"      = "registry.example.invalid/mirror/sheepit-api@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    }
+    error_message = "the one-off task definitions pin their images by digest too"
+  }
+}
+
+# Security review S-1: a partial map would run the missing images by a movable tag.
+run "partial_digests_are_refused" {
+  command = plan
+
+  variables {
+    image_digests = {
+      api   = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      proxy = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  }
+
+  expect_failures = [var.image_digests]
+}
+
+# ── Crash symbol storage ──────────────────────────────────────────────────────────────────────
+
+run "no_symbol_bucket_means_no_storage_and_no_task_policy" {
+  command = apply
+
+  assert {
+    condition     = length(aws_iam_role_policy.task_symbol_storage) == 0 && output.task_role_policy_json == null
+    error_message = "without a symbol bucket the task role gets no policy"
+  }
+
+  assert {
+    condition = alltrue([
+      for c in jsondecode(aws_ecs_task_definition.worker.container_definitions) :
+      length([for e in try(c.environment, []) : e if startswith(e.name, "SHEEPIT_S3_") || e.name == "SHEEPIT_STORAGE_BACKEND"]) == 0
+    ])
+    error_message = "without a symbol bucket no storage variable reaches a container"
+  }
+}
+
+run "symbol_bucket_wires_env_and_a_prefix_scoped_policy" {
+  command = apply
+
+  variables {
+    symbol_storage_bucket_arn  = "arn:aws:s3:::example-sheepit-symbols"
+    symbol_storage_key_prefix  = "crash/symbols/"
+    symbol_storage_kms_key_arn = "arn:aws:kms:us-east-1:111122223333:key/00000000-0000-0000-0000-000000000000"
+    api_environment            = { SHEEPIT_STORAGE_PRESIGN = "off", SHEEPIT_CRASH_REGROUP_ENABLED = "1" }
+  }
+
+  assert {
+    condition = alltrue([
+      for td in [aws_ecs_task_definition.edge, aws_ecs_task_definition.worker] : {
+        for e in one([for c in jsondecode(td.container_definitions) : c.environment if c.name == "api"]) : e.name => e.value
+        if startswith(e.name, "SHEEPIT_S3_") || startswith(e.name, "SHEEPIT_STORAGE_") || e.name == "SHEEPIT_CRASH_REGROUP_ENABLED"
+        } == {
+        SHEEPIT_STORAGE_BACKEND       = "s3"
+        SHEEPIT_STORAGE_PRESIGN       = "off"
+        SHEEPIT_S3_BUCKET             = "example-sheepit-symbols"
+        SHEEPIT_S3_KEY_PREFIX         = "crash/symbols/"
+        SHEEPIT_S3_REGION             = "us-east-1"
+        SHEEPIT_S3_SSE                = "aws:kms"
+        SHEEPIT_S3_SSE_KMS_KEY_ID     = "arn:aws:kms:us-east-1:111122223333:key/00000000-0000-0000-0000-000000000000"
+        SHEEPIT_CRASH_REGROUP_ENABLED = "1"
+      }
+    ])
+    error_message = "the api container on both services gets the bucket, the prefix, the region and the KMS key, and no credential"
+  }
+
+  assert {
+    condition = jsondecode(aws_iam_role_policy.task_symbol_storage[0].policy).Statement == [
+      {
+        Sid      = "SymbolObjects"
+        Effect   = "Allow"
+        Action   = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:AbortMultipartUpload"]
+        Resource = ["arn:aws:s3:::example-sheepit-symbols/crash/symbols/*"]
+      },
+      {
+        Sid      = "SymbolBucketList"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = ["arn:aws:s3:::example-sheepit-symbols"]
+      },
+      {
+        Sid       = "SymbolKmsViaS3"
+        Effect    = "Allow"
+        Action    = ["kms:GenerateDataKey", "kms:Decrypt"]
+        Resource  = ["arn:aws:kms:us-east-1:111122223333:key/00000000-0000-0000-0000-000000000000"]
+        Condition = { StringEquals = { "kms:ViaService" = "s3.us-east-1.amazonaws.com" } }
+      },
+    ]
+    error_message = "the task policy grants objects under the prefix only, lists the bucket, and uses the key only through S3"
+  }
+
+  assert {
+    condition     = output.task_role_policy_json == aws_iam_role_policy.task_symbol_storage[0].policy
+    error_message = "the output a supplied role copies is the policy a created role gets"
+  }
+}
+
+run "symbol_bucket_in_another_region" {
+  command = apply
+
+  variables {
+    symbol_storage_bucket_arn  = "arn:aws:s3:::example-sheepit-symbols"
+    symbol_storage_kms_key_arn = "arn:aws:kms:eu-west-1:111122223333:key/00000000-0000-0000-0000-000000000000"
+    symbol_storage_region      = "eu-west-1"
+  }
+
+  assert {
+    condition = [
+      for s in jsondecode(aws_iam_role_policy.task_symbol_storage[0].policy).Statement : s.Condition if s.Sid == "SymbolKmsViaS3"
+    ] == [{ StringEquals = { "kms:ViaService" = "s3.eu-west-1.amazonaws.com" } }]
+    error_message = "the KMS condition names the bucket's region, not the install's"
+  }
+
+  assert {
+    condition     = one([for e in one([for c in jsondecode(aws_ecs_task_definition.worker.container_definitions) : c.environment if c.name == "api"]) : e.value if e.name == "SHEEPIT_S3_REGION"]) == "eu-west-1"
+    error_message = "symbol_storage_region is the region the api uses"
+  }
+}
+
+run "supplied_task_role_gets_no_policy_but_the_output" {
+  command = apply
+
+  variables {
+    task_role_arn             = "arn:aws:iam::111122223333:role/platform-sheepit-task"
+    symbol_storage_bucket_arn = "arn:aws:s3:::example-sheepit-symbols"
+  }
+
+  assert {
+    condition     = length(aws_iam_role_policy.task_symbol_storage) == 0 && length(jsondecode(output.task_role_policy_json).Statement) == 2
+    error_message = "a supplied role is never modified; the output carries what it must grant (no KMS statement without a key)"
+  }
+}
+
+run "symbol_region_typo_is_refused" {
+  command = plan
+
+  variables {
+    symbol_storage_bucket_arn = "arn:aws:s3:::example-sheepit-symbols"
+    symbol_storage_region     = "us-east"
+  }
+
+  expect_failures = [var.symbol_storage_region]
+}
+
+run "symbol_region_override_is_not_an_api_environment_key" {
+  command = plan
+
+  variables {
+    api_environment = { SHEEPIT_S3_REGION = "eu-west-1" }
+  }
+
+  expect_failures = [var.api_environment]
+}
+
+run "symbol_kms_key_in_another_region_is_refused" {
+  command = plan
+
+  variables {
+    symbol_storage_bucket_arn  = "arn:aws:s3:::example-sheepit-symbols"
+    symbol_storage_kms_key_arn = "arn:aws:kms:eu-west-1:111122223333:key/00000000-0000-0000-0000-000000000000"
+  }
+
+  expect_failures = [aws_ecs_service.edge]
+}
+
+run "static_s3_keys_are_refused" {
+  command = plan
+
+  variables {
+    api_environment = { SHEEPIT_S3_ACCESS_KEY_ID = "placeholder" }
+  }
+
+  expect_failures = [var.api_environment]
+}
+
+run "backend_selector_is_refused" {
+  command = plan
+
+  variables {
+    api_environment = { SHEEPIT_STORAGE_BACKEND = "filesystem" }
+  }
+
+  expect_failures = [var.api_environment]
+}
+
+run "regroup_false_is_refused" {
+  command = plan
+
+  variables {
+    api_environment = { SHEEPIT_CRASH_REGROUP_ENABLED = "false" }
+  }
+
+  expect_failures = [var.api_environment]
+}
+
+run "presign_typo_is_refused" {
+  command = plan
+
+  variables {
+    api_environment = { SHEEPIT_STORAGE_PRESIGN = "PUT" }
+  }
+
+  expect_failures = [var.api_environment]
+}
+
+run "symbol_prefix_must_end_in_a_slash" {
+  command = plan
+
+  variables {
+    symbol_storage_bucket_arn = "arn:aws:s3:::example-sheepit-symbols"
+    symbol_storage_key_prefix = "sheepit"
+  }
+
+  expect_failures = [var.symbol_storage_key_prefix]
+}
+
+run "symbol_bucket_must_be_a_bucket_arn" {
+  command = plan
+
+  variables {
+    symbol_storage_bucket_arn = "arn:aws:s3:::example-sheepit-symbols/*"
+  }
+
+  expect_failures = [var.symbol_storage_bucket_arn]
+}
+
+run "symbol_kms_needs_the_bucket" {
+  command = plan
+
+  variables {
+    symbol_storage_kms_key_arn = "arn:aws:kms:us-east-1:111122223333:key/00000000-0000-0000-0000-000000000000"
+  }
+
+  expect_failures = [aws_ecs_service.edge]
 }
 
 run "ecr_mirror_scopes_pull" {
@@ -415,6 +673,9 @@ run "maintenance_release_step_two" {
   variables {
     image_version           = "0.7.0"
     maintenance_ack_version = "0.7.0"
+    optional_secret_arns = {
+      SHEEPIT_ASSIGNMENT_TOKEN_KEYRING = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/assignment-keys"
+    }
   }
 
   assert {
@@ -431,12 +692,65 @@ run "maintenance_release_step_two" {
   }
 }
 
+# The keyring precondition compares parsed numbers, never strings: 0.10 sorts after 0.7.
+run "keyring_not_required_before_0_7" {
+  command = plan
+
+  variables {
+    image_version = "0.6.0"
+  }
+}
+
+run "keyring_required_at_0_7" {
+  command = plan
+
+  variables {
+    image_version = "0.7.0"
+  }
+
+  expect_failures = [aws_ecs_service.edge]
+}
+
+run "keyring_required_at_0_10" {
+  command = plan
+
+  variables {
+    image_version = "0.10.0"
+  }
+
+  expect_failures = [aws_ecs_service.edge]
+}
+
+run "keyring_required_for_0_7_prerelease" {
+  command = plan
+
+  variables {
+    image_version = "0.7.0-rc.1"
+  }
+
+  expect_failures = [aws_ecs_service.edge]
+}
+
+run "keyring_accepted_at_0_7" {
+  command = plan
+
+  variables {
+    image_version = "0.7.0"
+    optional_secret_arns = {
+      SHEEPIT_ASSIGNMENT_TOKEN_KEYRING = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/assignment-keys"
+    }
+  }
+}
+
 run "stale_ack_is_refused" {
   command = plan
 
   variables {
     image_version           = "0.8.0"
     maintenance_ack_version = "0.7.0"
+    optional_secret_arns = {
+      SHEEPIT_ASSIGNMENT_TOKEN_KEYRING = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/assignment-keys"
+    }
   }
 
   expect_failures = [aws_ecs_service.edge]
@@ -652,6 +966,78 @@ run "maximum_that_rounds_to_desired_is_refused" {
   expect_failures = [aws_ecs_service.edge]
 }
 
+# Positive control for the run above: the same single task passes with a maximum that leaves room
+# (and one spare instance), so the refusal above comes from the rounding precondition alone, not
+# from the placement one (expect_failures names only the resource).
+run "single_edge_task_with_room_is_accepted" {
+  command = plan
+
+  variables {
+    edge_desired_count              = 1
+    edge_deployment_maximum_percent = 200
+    cluster_instance_count          = 2
+  }
+
+  assert {
+    condition     = aws_ecs_service.edge.deployment_maximum_percent == 200
+    error_message = "a single edge task rolls at 100/200"
+  }
+}
+
+run "update_check_value_other_than_off_is_refused" {
+  command = plan
+
+  variables {
+    api_environment = { SHEEPIT_UPDATE_CHECK = "false" }
+  }
+
+  expect_failures = [var.api_environment]
+}
+
+run "update_check_off_with_case_and_spaces_is_accepted" {
+  command = plan
+
+  variables {
+    api_environment = { SHEEPIT_UPDATE_CHECK = " OFF " }
+  }
+}
+
+run "http_update_manifest_url_is_refused" {
+  command = plan
+
+  variables {
+    api_environment = { SHEEPIT_UPDATE_MANIFEST_URL = "http://updates.example.invalid/manifest.json" }
+  }
+
+  expect_failures = [var.api_environment]
+}
+
+run "blank_update_values_are_accepted" {
+  command = plan
+
+  variables {
+    api_environment = { SHEEPIT_UPDATE_MANIFEST_URL = "", SHEEPIT_UPDATE_CHECK = "" }
+  }
+}
+
+run "manifest_url_without_host_or_with_userinfo_is_refused" {
+  command = plan
+
+  variables {
+    api_environment = { SHEEPIT_UPDATE_MANIFEST_URL = "https://real@evil.example.invalid/m.json" }
+  }
+
+  expect_failures = [var.api_environment]
+}
+
+run "absent_update_keys_are_accepted" {
+  command = plan
+
+  variables {
+    api_environment = { LOG_LEVEL = "info" }
+  }
+}
+
 run "maximum_at_or_below_100_is_refused" {
   command = plan
 
@@ -668,7 +1054,8 @@ run "update_check_and_licence_are_accepted" {
   variables {
     api_environment = { SHEEPIT_UPDATE_CHECK = "off", SHEEPIT_UPDATE_MANIFEST_URL = "https://updates.example.invalid/manifest.json" }
     optional_secret_arns = {
-      SHEEPIT_LICENCE = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/licence"
+      SHEEPIT_LICENCE                  = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/licence"
+      SHEEPIT_ASSIGNMENT_TOKEN_KEYRING = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/assignment-keys"
     }
   }
 
@@ -685,6 +1072,27 @@ run "update_check_and_licence_are_accepted" {
     ], "SHEEPIT_LICENCE")
     error_message = "SHEEPIT_LICENCE reaches the api container as a secret"
   }
+
+  assert {
+    condition = alltrue(flatten([
+      for td in [aws_ecs_task_definition.edge, aws_ecs_task_definition.worker] : [
+        for c in jsondecode(td.container_definitions) :
+        { for x in c.secrets : x.name => x.valueFrom }["SHEEPIT_ASSIGNMENT_TOKEN_KEYRING"] == var.optional_secret_arns.SHEEPIT_ASSIGNMENT_TOKEN_KEYRING
+        if c.name == "api"
+      ]
+    ]))
+    error_message = "The same assignment keyring ARN must reach both api and worker as a secret."
+  }
+}
+
+run "assignment_keyring_is_not_plaintext_environment" {
+  command = plan
+
+  variables {
+    api_environment = { SHEEPIT_ASSIGNMENT_TOKEN_KEYRING = "must-use-optional-secret-arns" }
+  }
+
+  expect_failures = [var.api_environment]
 }
 
 run "grace_without_margin_is_refused" {
@@ -767,5 +1175,252 @@ run "kms_decrypt_only_via_secret_services" {
       for s in jsondecode(aws_iam_role_policy.execution[0].policy).Statement : s.Condition if s.Sid == "DecryptListedSecrets"
     ] == [{ StringEquals = { "kms:ViaService" = ["secretsmanager.us-east-1.amazonaws.com", "ssm.us-east-1.amazonaws.com"] } }]
     error_message = "kms:Decrypt is limited to Secrets Manager and Parameter Store"
+  }
+}
+
+run "private_ca_and_proxy_reach_the_containers" {
+  command = apply
+
+  variables {
+    extra_ca_bundle_pem = "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----"
+    api_environment = {
+      HTTPS_PROXY = "http://proxy.example.invalid:3128"
+      NO_PROXY    = ".corp.example.invalid"
+    }
+  }
+
+  assert {
+    condition = alltrue([
+      for t in [aws_ecs_task_definition.edge, aws_ecs_task_definition.worker] : alltrue([
+        for c in jsondecode(t.container_definitions) : (
+          { for e in c.environment : e.name => e.value }["NODE_EXTRA_CA_CERTS"] == "/etc/sheepit/extra-ca.pem"
+          && { for e in c.environment : e.name => e.value }["NODE_USE_ENV_PROXY"] == "1"
+          && { for e in c.environment : e.name => e.value }["HTTPS_PROXY"] == "http://proxy.example.invalid:3128"
+          && { for e in c.environment : e.name => e.value }["NO_PROXY"] == ".corp.example.invalid,localhost,127.0.0.1,::1,169.254.169.254,169.254.170.2"
+        ) if c.name == "api"
+      ])
+    ])
+    error_message = "api on the edge task and the worker gets the CA path, the proxy and the derived NO_PROXY"
+  }
+
+  assert {
+    condition = alltrue([
+      for c in jsondecode(aws_ecs_task_definition.edge.container_definitions) :
+      { for e in c.environment : e.name => e.value }["NODE_EXTRA_CA_CERTS"] == "/etc/sheepit/extra-ca.pem" if c.name == "migrate"
+    ])
+    error_message = "migrate trusts the extra CA too"
+  }
+
+  assert {
+    condition = alltrue([
+      for c in jsondecode(aws_ecs_task_definition.edge.container_definitions) :
+      strcontains(c.command[0], "/etc/sheepit/extra-ca.pem") if c.name == "postgres-ca"
+    ])
+    error_message = "the init container writes the extra CA file"
+  }
+}
+
+run "no_proxy_or_ca_by_default" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for c in jsondecode(aws_ecs_task_definition.edge.container_definitions) :
+      length(setintersection(toset([for e in c.environment : e.name]), toset(["NODE_EXTRA_CA_CERTS", "NODE_USE_ENV_PROXY", "NO_PROXY", "HTTPS_PROXY"]))) == 0 if contains(["api", "migrate"], c.name)
+    ])
+    error_message = "without the inputs nothing is set"
+  }
+}
+
+run "extra_ca_must_be_pem" {
+  command = plan
+
+  variables {
+    extra_ca_bundle_pem = "not a certificate"
+  }
+
+  expect_failures = [var.extra_ca_bundle_pem]
+}
+
+# ── One-off operator tasks (ops.tf) ──────────────────────────────────────────────────────────
+
+run "ops_task_definitions" {
+  command = apply
+
+  assert {
+    condition = {
+      for k, td in aws_ecs_task_definition.ops : k => [for c in jsondecode(td.container_definitions) : c.name]
+    } == { migrate = ["postgres-ca", "migrate"], api = ["postgres-ca", "script"] }
+    error_message = "ops-migrate runs postgres-ca then migrate; ops-api runs postgres-ca then script: neither has an api, web or proxy container"
+  }
+
+  assert {
+    condition = [for c in jsondecode(aws_ecs_task_definition.ops["migrate"].container_definitions) : c.image] == [
+      "registry.example.invalid/mirror/sheepit-migrate:0.6.0",
+      "registry.example.invalid/mirror/sheepit-migrate:0.6.0",
+    ]
+    error_message = "the migrate one-off task runs the migrate image only"
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for td in aws_ecs_task_definition.ops : [
+        for c in jsondecode(td.container_definitions) :
+        length(try(c.portMappings, [])) == 0 && try(c.healthCheck, null) == null
+      ]
+    ]))
+    error_message = "no one-off container publishes a port or has a health check: nothing in them serves"
+  }
+
+  assert {
+    condition = alltrue([
+      for td in aws_ecs_task_definition.ops : (
+        td.family != aws_ecs_task_definition.edge.family && td.family != aws_ecs_task_definition.worker.family
+        && td.network_mode == "awsvpc" && toset(td.requires_compatibilities) == toset(["EC2"])
+        && td.execution_role_arn == aws_ecs_task_definition.edge.execution_role_arn
+        && [for p in td.placement_constraints : p.expression] == ["attribute:ecs.cpu-architecture == x86_64"]
+      )
+    ])
+    error_message = "one-off tasks are their own families, awsvpc on EC2, on the services' architecture, with the same execution role"
+  }
+
+  assert {
+    condition = alltrue([
+      for td in aws_ecs_task_definition.ops : try(td.task_role_arn, null) == null || td.task_role_arn == ""
+    ])
+    error_message = "one-off tasks get no task role: no AWS credentials reach their containers"
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for td in aws_ecs_task_definition.ops : [
+        for c in jsondecode(td.container_definitions) : c.essential == (c.name != "postgres-ca")
+      ]
+    ]))
+    error_message = "the job container is essential (its exit ends the task); postgres-ca runs to completion"
+  }
+
+  assert {
+    condition = alltrue([
+      for k, td in aws_ecs_task_definition.ops : [
+        for c in jsondecode(td.container_definitions) : c.dependsOn if c.name != "postgres-ca"
+      ][0] == [{ containerName = "postgres-ca", condition = "SUCCESS" }]
+    ])
+    error_message = "the job waits for the CA bundle to be written"
+  }
+
+  # The env and secrets match the migrate container of the service tasks exactly.
+  assert {
+    condition = [
+      for c in jsondecode(aws_ecs_task_definition.ops["migrate"].container_definitions) : [c.environment, c.secrets, c.mountPoints] if c.name == "migrate"
+      ] == [
+      for c in jsondecode(aws_ecs_task_definition.worker.container_definitions) : [c.environment, c.secrets, c.mountPoints] if c.name == "migrate"
+    ]
+    error_message = "the one-off migrate container gets exactly the services' migrate environment, secrets and CA mount"
+  }
+
+  assert {
+    condition = [
+      for c in jsondecode(aws_ecs_task_definition.ops["migrate"].container_definitions) : c.command if c.name == "postgres-ca"
+      ] == [
+      for c in jsondecode(aws_ecs_task_definition.worker.container_definitions) : c.command if c.name == "postgres-ca"
+    ]
+    error_message = "the one-off tasks write the same CA bundle"
+  }
+
+  assert {
+    condition = {
+      for k, td in aws_ecs_task_definition.ops : k => [
+        for c in jsondecode(td.container_definitions) : c.command if c.name != "postgres-ca"
+      ][0]
+      } == {
+      migrate = ["install-admin", "--help"]
+      api     = ["node", "apps/api/dist/scripts/crash-regroup.js", "--help"]
+    }
+    error_message = "run without an override, each one-off task only prints usage: it never migrates and never starts the server"
+  }
+
+  assert {
+    condition = [
+      for c in jsondecode(aws_ecs_task_definition.ops["api"].container_definitions) : {
+        env     = { for e in c.environment : e.name => e.value }
+        secrets = { for s in c.secrets : s.name => s.valueFrom }
+      } if c.name == "script"
+      ] == [{
+        env = { SHEEPIT_DISTRIBUTION = "byoc", SHEEPIT_ROLE = "api", SHEEPIT_RUNTIME = "ecs" }
+        secrets = {
+          DATABASE_URL            = var.secret_arns.database_url
+          DATABASE_URL_BYPASS_RLS = var.secret_arns.database_url_bypass_rls
+        }
+    }]
+    error_message = "the api one-off task holds the two connection strings and nothing else (no JWT secret, so the server cannot start) and SHEEPIT_ROLE=api, so never a scheduler"
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for td in aws_ecs_task_definition.ops : [
+        for c in jsondecode(td.container_definitions) : [
+          c.logConfiguration.options["awslogs-stream-prefix"] == "ops",
+          c.logConfiguration.options["awslogs-group"] == "/sheepit/sheepit",
+        ]
+      ]
+    ]))
+    error_message = "one-off tasks log to the install's log group under the ops/ stream prefix"
+  }
+
+  assert {
+    condition = jsondecode(output.ops_run_task.network_configuration) == {
+      awsvpcConfiguration = {
+        subnets        = ["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"]
+        securityGroups = ["sg-0123456789abcdef0"]
+      }
+    }
+    error_message = "the run-task network configuration is the services' subnets and security groups"
+  }
+
+  assert {
+    condition = (
+      output.ops_run_task.cluster == "platform-ec2" && output.ops_run_task.capacity_provider_name == "platform-ec2-x86"
+      && output.ops_run_task.migrate.family == "sheepit-ops-migrate" && output.ops_run_task.migrate.container == "migrate"
+      && output.ops_run_task.api.family == "sheepit-ops-api" && output.ops_run_task.api.container == "script"
+      && output.ops_run_task.log_group_name == "/sheepit/sheepit"
+      && output.ops_task_definition_arn == aws_ecs_task_definition.ops["migrate"].arn
+      && output.ops_api_task_definition_arn == aws_ecs_task_definition.ops["api"].arn
+    )
+    error_message = "ops_run_task names the cluster, capacity provider, families, containers and log group"
+  }
+}
+
+run "ops_tasks_follow_the_ca_and_maintenance_inputs" {
+  command = apply
+
+  variables {
+    extra_ca_bundle_pem     = "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----"
+    maintenance_ack_version = "0.6.0"
+  }
+
+  assert {
+    condition = [
+      for c in jsondecode(aws_ecs_task_definition.ops["migrate"].container_definitions) : c.environment if c.name == "migrate"
+      ] == [
+      for c in jsondecode(aws_ecs_task_definition.edge.container_definitions) : c.environment if c.name == "migrate"
+    ]
+    error_message = "the one-off migrate environment tracks the services' (extra CA, maintenance ack)"
+  }
+
+  assert {
+    condition = alltrue([
+      for c in jsondecode(aws_ecs_task_definition.ops["api"].container_definitions) :
+      { for e in c.environment : e.name => e.value }["NODE_EXTRA_CA_CERTS"] == "/etc/sheepit/extra-ca.pem" if c.name == "script"
+    ])
+    error_message = "the api one-off task trusts the extra CA"
+  }
+
+  assert {
+    condition = alltrue([
+      for c in jsondecode(aws_ecs_task_definition.ops["api"].container_definitions) :
+      strcontains(c.command[0], "/etc/sheepit/extra-ca.pem") if c.name == "postgres-ca"
+    ])
+    error_message = "the one-off init container writes the extra CA file"
   }
 }

@@ -34,6 +34,7 @@
 # compose.managed.yml. It runs the migrate image's shell and exits.
 
 locals {
+  image_semver   = regex("^([0-9]+)\\.([0-9]+)\\.", var.image_version)
   edge_max_tasks = floor(var.edge_desired_count * var.edge_deployment_maximum_percent / 100)
 
   images = {
@@ -69,6 +70,7 @@ locals {
     web        = [for k in sort(keys(local.web_environment)) : { name = k, value = local.web_environment[k] }]
     proxy      = [for k in sort(keys(local.proxy_environment)) : { name = k, value = local.proxy_environment[k] }]
     migrate    = [for k in sort(keys(local.migrate_environment)) : { name = k, value = local.migrate_environment[k] }]
+    ops_api    = [for k in sort(keys(local.ops_api_environment)) : { name = k, value = local.ops_api_environment[k] }]
   }
 
   # The two containers every task starts with. `svc` picks the log stream prefix.
@@ -82,7 +84,7 @@ locals {
         memory           = 64
         startTimeout     = 60
         entryPoint       = ["/bin/sh", "-c"]
-        command          = ["umask 022 && printf '%s\\n' '${trimspace(var.db_ca_bundle_pem)}' > ${local.ca_file}"]
+        command          = ["umask 022 && printf '%s\\n' '${trimspace(var.db_ca_bundle_pem)}' > ${local.ca_file}${var.extra_ca_bundle_pem == null ? "" : " && printf '%s\\n' '${trimspace(var.extra_ca_bundle_pem)}' > ${local.ca_dir}/extra-ca.pem"}"]
         mountPoints      = local.ca_mount_rw
         logConfiguration = local.log_options[svc]
       },
@@ -323,8 +325,27 @@ resource "aws_ecs_service" "edge" {
       error_message = "cluster_instance_count must be at least floor(edge_desired_count x edge_deployment_maximum_percent / 100) (4 at the defaults): each edge task needs its own instance (distinctInstance) and a rolling upgrade runs old and new side by side. A placement shortfall stalls the deployment without tripping the circuit breaker."
     }
     precondition {
+      # Numeric compare on the parsed major.minor: a string compare would order 0.10 before 0.7.
+      condition = (
+        tonumber(local.image_semver[0]) == 0 && tonumber(local.image_semver[1]) < 7
+      ) || contains(keys(var.optional_secret_arns), "SHEEPIT_ASSIGNMENT_TOKEN_KEYRING")
+      error_message = "image_version 0.7.0 or later requires optional_secret_arns to contain SHEEPIT_ASSIGNMENT_TOKEN_KEYRING: the api task refuses to start without the keyring, and a worker without it cannot read assignment receipts (it is not boot-checked, so only this plan check protects it). Add its secret ARN, then apply."
+    }
+    precondition {
       condition     = var.maintenance_ack_version == null || var.maintenance_ack_version == var.image_version
       error_message = "maintenance_ack_version acknowledges one release: it must equal image_version, or be null."
+    }
+    precondition {
+      condition     = var.symbol_storage_kms_key_arn == null || var.symbol_storage_bucket_arn != null
+      error_message = "symbol_storage_kms_key_arn encrypts the symbol bucket: set symbol_storage_bucket_arn too, or leave both null."
+    }
+    precondition {
+      condition     = var.symbol_storage_region == null || var.symbol_storage_bucket_arn != null
+      error_message = "symbol_storage_region is the symbol bucket's region: set symbol_storage_bucket_arn too, or leave it null."
+    }
+    precondition {
+      condition     = var.symbol_storage_kms_key_arn == null || split(":", coalesce(var.symbol_storage_kms_key_arn, "::::"))[3] == local.symbol_region
+      error_message = "symbol_storage_kms_key_arn must be in the symbol bucket's region (symbol_storage_region, or the install's region when that is null): S3 uses a key in the bucket's region only."
     }
   }
 }

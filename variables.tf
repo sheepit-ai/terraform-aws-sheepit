@@ -55,7 +55,7 @@ variable "cpu_architecture" {
 }
 
 variable "cluster_instance_count" {
-  description = "How many container instances the capacity provider keeps available to this install at minimum. The edge service places one task per instance (distinctInstance) and a rolling upgrade runs up to floor(edge_desired_count x edge_deployment_maximum_percent / 100) edge tasks at once (4 at the defaults), so this must be at least that, or the upgrade cannot place its new tasks and stalls. The worker is a separate task group and may share an instance. The module cannot read this from the cluster; you declare it."
+  description = "How many container instances the capacity provider keeps available to this install at minimum. The edge service places one task per instance (distinctInstance) and a rolling upgrade runs up to floor(edge_desired_count x edge_deployment_maximum_percent / 100) edge tasks at once (4 at the defaults), so this must be at least that, or the upgrade cannot place its new tasks and stalls. The worker is a separate task group and may share an instance. Exactly the minimum leaves no placement headroom: if one instance is draining or lost during a rollout (for example 150% with edge_desired_count 2 on exactly 3 instances) the new task cannot be placed and the deployment stalls, so add one instance above the minimum where you can. The module cannot read this from the cluster; you declare it."
   type        = number
 
   validation {
@@ -220,8 +220,19 @@ variable "db_ca_bundle_pem" {
   type        = string
 
   validation {
-    condition     = can(regex("-----BEGIN CERTIFICATE-----", var.db_ca_bundle_pem)) && can(regex("-----END CERTIFICATE-----", var.db_ca_bundle_pem)) && length(var.db_ca_bundle_pem) <= 24576 && !can(regex("'", var.db_ca_bundle_pem))
+    condition     = can(regex("-----BEGIN CERTIFICATE-----", var.db_ca_bundle_pem)) && can(regex("-----END CERTIFICATE-----", var.db_ca_bundle_pem)) && length(var.db_ca_bundle_pem) <= 24576 && !can(regex("'", var.db_ca_bundle_pem)) && !can(regex("PRIVATE KEY", var.db_ca_bundle_pem))
     error_message = "db_ca_bundle_pem must be a PEM certificate bundle (BEGIN and END CERTIFICATE markers) of at most 24 KiB with no single quotes."
+  }
+}
+
+variable "extra_ca_bundle_pem" {
+  description = "PEM bundle of extra root certificates the API should trust for outbound HTTPS (a private or TLS-inspecting CA; Node bundles its own roots and ignores the host's store). Public data, not a secret. Written into each task at /etc/sheepit/extra-ca.pem, and NODE_EXTRA_CA_CERTS is set to it on api, worker and migrate. null adds nothing. At most 8 KiB: it shares the task-definition size budget with db_ca_bundle_pem. It is a trust root for all the API's TLS (SMTP, SSO, webhooks); the database CA is db_ca_bundle_pem."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.extra_ca_bundle_pem == null || (can(regex("-----BEGIN CERTIFICATE-----", var.extra_ca_bundle_pem)) && can(regex("-----END CERTIFICATE-----", var.extra_ca_bundle_pem)) && length(var.extra_ca_bundle_pem) <= 8192 && !can(regex("'", var.extra_ca_bundle_pem)) && !can(regex("PRIVATE KEY", var.extra_ca_bundle_pem)))
+    error_message = "extra_ca_bundle_pem must be null or a PEM certificate bundle (BEGIN and END CERTIFICATE markers) of at most 8 KiB with no single quotes."
   }
 }
 
@@ -259,10 +270,10 @@ variable "optional_secret_arns" {
     condition = alltrue([
       for k in keys(var.optional_secret_arns) : contains([
         "SMTP_USER", "SMTP_PASS", "SHEEPIT_SSO_CLIENT_SECRET", "SHEEPIT_SSO_REFRESH_TOKEN_KEY",
-        "MFA_ENCRYPTION_KEY", "SHEEPIT_ALERT_WEBHOOK_URL", "SHEEPIT_LICENCE",
+        "MFA_ENCRYPTION_KEY", "SHEEPIT_ASSIGNMENT_TOKEN_KEYRING", "SHEEPIT_ALERT_WEBHOOK_URL", "SHEEPIT_LICENCE",
       ], k)
     ])
-    error_message = "optional_secret_arns keys must be one of SMTP_USER, SMTP_PASS, SHEEPIT_SSO_CLIENT_SECRET, SHEEPIT_SSO_REFRESH_TOKEN_KEY, MFA_ENCRYPTION_KEY, SHEEPIT_ALERT_WEBHOOK_URL, SHEEPIT_LICENCE."
+    error_message = "optional_secret_arns keys must be one of SMTP_USER, SMTP_PASS, SHEEPIT_SSO_CLIENT_SECRET, SHEEPIT_SSO_REFRESH_TOKEN_KEY, MFA_ENCRYPTION_KEY, SHEEPIT_ASSIGNMENT_TOKEN_KEYRING, SHEEPIT_ALERT_WEBHOOK_URL, SHEEPIT_LICENCE."
   }
 
   validation {
@@ -274,7 +285,7 @@ variable "optional_secret_arns" {
 }
 
 variable "api_environment" {
-  description = "Optional non-secret settings for the api and worker containers, keyed by variable name. Only the documented optional variables are accepted; the ones this module derives are not."
+  description = "Optional non-secret settings for the api and worker containers, keyed by variable name. HTTPS_PROXY/HTTP_PROXY are stored in plaintext in state and the task definition (optional_secret_arns does not accept them): use a proxy URL WITHOUT credentials. Only the documented optional variables are accepted; the ones this module derives are not."
   type        = map(string)
   default     = {}
 
@@ -291,10 +302,31 @@ variable "api_environment" {
         "SHEEPIT_RETENTION_DAYS_PERFORMANCE_METRICS", "SHEEPIT_RETENTION_DAYS_END_USER_SESSIONS",
         "SHEEPIT_RETENTION_DAYS_RELEASE_HEALTH", "SHEEPIT_ALERT_SINKS", "SHEEPIT_INGEST_LAG_THRESHOLD",
         "SHEEPIT_SERVER_ERROR_THRESHOLD", "SHEEPIT_SERVER_ERROR_WINDOW_MINUTES",
-        "SHEEPIT_UPDATE_CHECK", "SHEEPIT_UPDATE_MANIFEST_URL",
+        "SHEEPIT_UPDATE_CHECK", "SHEEPIT_UPDATE_MANIFEST_URL", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+        "SHEEPIT_STORAGE_PRESIGN", "SHEEPIT_CRASH_REGROUP_ENABLED",
       ], k)
     ])
     error_message = "api_environment accepts only the documented optional variables (see the module README). Secrets go in optional_secret_arns."
+  }
+
+  validation {
+    condition     = contains(["", "off"], lower(trimspace(try(var.api_environment["SHEEPIT_UPDATE_CHECK"], ""))))
+    error_message = "SHEEPIT_UPDATE_CHECK in api_environment must be \"off\" (case and surrounding spaces ignored) or blank. The api treats any other value, such as \"false\" or \"disabled\", as unset and leaves the check to the dashboard toggle. To leave the check to the dashboard, omit the key."
+  }
+
+  validation {
+    condition     = trimspace(try(var.api_environment["SHEEPIT_UPDATE_MANIFEST_URL"], "")) == "" || can(regex("^https://[A-Za-z0-9][^/?#@[:space:]]*([/?#][^[:space:]]*)?$", var.api_environment["SHEEPIT_UPDATE_MANIFEST_URL"]))
+    error_message = "SHEEPIT_UPDATE_MANIFEST_URL in api_environment must be an https:// URL with a host and no userinfo or spaces, or blank (the api does not crash on any other value: the update check reports env_invalid, shows a warning and does not run). To use the vendor default, omit the key or leave it blank."
+  }
+
+  validation {
+    condition     = contains(["", "off", "get", "put", "both"], try(var.api_environment["SHEEPIT_STORAGE_PRESIGN"], ""))
+    error_message = "SHEEPIT_STORAGE_PRESIGN in api_environment must be off, get, put or both, or blank (the api refuses to boot on any other value)."
+  }
+
+  validation {
+    condition     = contains(["", "1", "true"], try(var.api_environment["SHEEPIT_CRASH_REGROUP_ENABLED"], ""))
+    error_message = "SHEEPIT_CRASH_REGROUP_ENABLED in api_environment must be \"1\" or \"true\", or blank (the api refuses to boot on any other value, \"false\" included). To leave the sweeper off, omit the key."
   }
 }
 
@@ -323,7 +355,7 @@ variable "execution_role_arn" {
 }
 
 variable "task_role_arn" {
-  description = "Existing task role, or null to create one with no permissions (the application calls no AWS API on a BYOC install)."
+  description = "Existing task role, or null to create one. A created role has no permissions unless symbol_storage_bucket_arn is set; a role you supply needs the policy in the README's \"Crash symbol storage\" section for that."
   type        = string
   default     = null
 
@@ -358,6 +390,52 @@ variable "iam_role_path" {
   validation {
     condition     = can(regex("^/([^/]+/)*$", var.iam_role_path))
     error_message = "iam_role_path must start and end with a slash."
+  }
+}
+
+# ── Crash symbol storage (optional; the bucket is yours) ──────────────────────────────────────
+
+variable "symbol_storage_bucket_arn" {
+  description = "S3 bucket for crash symbol files (sheepit symbols upload), or null to leave symbol upload off (every symbols request answers 501). When set, the api and worker use it through the task role, never a static key; a created task role gets a policy scoped to symbol_storage_key_prefix. The module never creates the bucket."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.symbol_storage_bucket_arn == null || can(regex("^arn:[^:*?]+:s3:::[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", var.symbol_storage_bucket_arn))
+    error_message = "symbol_storage_bucket_arn must be an S3 bucket ARN (arn:<partition>:s3:::<bucket>, no key or wildcard), or null."
+  }
+}
+
+variable "symbol_storage_key_prefix" {
+  description = "Key prefix every symbol object lives under, ending in a slash. The created policy grants exactly this prefix, and the api is given the same value, so the two cannot disagree."
+  type        = string
+  default     = "sheepit/"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._=+@-]+(/[A-Za-z0-9._=+@-]+)*/$", var.symbol_storage_key_prefix)) && !strcontains(var.symbol_storage_key_prefix, "..")
+    error_message = "symbol_storage_key_prefix must be one or more path segments ending in a slash (such as sheepit/), with no leading slash, empty segment, \"..\" or wildcard."
+  }
+}
+
+variable "symbol_storage_region" {
+  description = "The symbol bucket's region, or null when it is the install's region (the region of dashboard_listener_arn). It is given to the api and names the KMS condition, so it must be the bucket's real region: a wrong one fails every upload."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.symbol_storage_region == null || can(regex("^[a-z]{2}(-[a-z]+)+-[0-9]+$", var.symbol_storage_region))
+    error_message = "symbol_storage_region must be an AWS region code (letters, dashes and a trailing number), or null for the install's region."
+  }
+}
+
+variable "symbol_storage_kms_key_arn" {
+  description = "Customer-managed KMS key for the symbol bucket (SSE-KMS), or null for the bucket's default encryption. When set, every write asks for SSE-KMS with this key, and a created task role may use it through S3 only. Needs symbol_storage_bucket_arn."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.symbol_storage_kms_key_arn == null || can(regex("^arn:[^:*?]+:kms:[^:*?]+:[0-9]+:key/[^*?]+$", var.symbol_storage_kms_key_arn))
+    error_message = "symbol_storage_kms_key_arn must be a KMS key ARN (key/..., not an alias), or null."
   }
 }
 
@@ -412,6 +490,12 @@ variable "image_digests" {
       for k, v in var.image_digests : contains(["proxy", "web", "api", "migrate"], k) && can(regex("^sha256:[0-9a-f]{64}$", v))
     ])
     error_message = "image_digests keys must be proxy, web, api or migrate, and each value a sha256:<64 hex> digest."
+  }
+
+  validation {
+    # A partial map would run the missing images by their mutable tag next to digest-pinned ones.
+    condition     = length(var.image_digests) == 0 || length(var.image_digests) == 4
+    error_message = "image_digests must be empty or pin all four images (proxy, web, api, migrate): a partial map leaves the missing images on a tag that can be moved."
   }
 }
 
