@@ -15,8 +15,15 @@ locals {
       INTERNAL_SERVICE_TOKEN  = var.secret_arns.internal_service_token
       MONITORING_SCRAPE_TOKEN = var.secret_arns.monitoring_scrape_token
     },
+    var.secret_arns.assignment_token_keyring == null ? {} : { SHEEPIT_ASSIGNMENT_TOKEN_KEYRING = var.secret_arns.assignment_token_keyring },
     var.optional_secret_arns,
   )
+
+  # Whether the keyring arrived through secret_arns, optional_secret_arns, or both (refused).
+  keyring_sources = (var.secret_arns.assignment_token_keyring == null ? 0 : 1) + (contains(keys(var.optional_secret_arns), "SHEEPIT_ASSIGNMENT_TOKEN_KEYRING") ? 1 : 0)
+
+  # Only the edge api serves /scim/v2; the worker never reads the SCIM tokens, so it does not get them.
+  worker_secret_arns = { for k, v in local.api_secret_arns : k => v if !contains(["SHEEPIT_SSO_SCIM_TOKEN", "SHEEPIT_SSO_SCIM_TOKEN_NEXT"], k) }
 
   # The migrator runs as the schema owner, exactly as compose.byoc.yml's `migrate` service does.
   # It defaults to the same owner connection string the API's bypass pool uses.
@@ -34,6 +41,7 @@ locals {
 
   # ECS `secrets` arrays, sorted by name so a plan never shows a reorder as a change.
   api_secrets     = [for k in sort(keys(local.api_secret_arns)) : { name = k, valueFrom = local.api_secret_arns[k] }]
+  worker_secrets  = [for k in sort(keys(local.worker_secret_arns)) : { name = k, valueFrom = local.worker_secret_arns[k] }]
   migrate_secrets = [for k in sort(keys(local.migrate_secret_arns)) : { name = k, valueFrom = local.migrate_secret_arns[k] }]
 
   # The one-off api-image task (ops.tf) gets the two connection strings and nothing else: the

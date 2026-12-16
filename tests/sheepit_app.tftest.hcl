@@ -284,8 +284,8 @@ run "defaults" {
   }
 
   assert {
-    condition     = aws_ecs_service.edge.health_check_grace_period_seconds == 1020
-    error_message = "the default grace covers migrate (600) + api boot (300) + 120"
+    condition     = aws_ecs_service.edge.health_check_grace_period_seconds == 1120
+    error_message = "the default grace covers migrate (600) + api boot (400) + 120"
   }
 
   assert {
@@ -294,17 +294,17 @@ run "defaults" {
       } == {
       "postgres-ca" = [60, null]
       "migrate"     = [600, 120]
-      "api"         = [900, 35]
-      "web"         = [900, null]
+      "api"         = [1000, 35]
+      "web"         = [1000, null]
       "proxy"       = [null, 30]
     }
-    error_message = "startTimeout sits on each waited-for container (migrate 600 for api; api and web 900 for proxy); proxy stops in 30 s, api in 35"
+    error_message = "startTimeout sits on each waited-for container (migrate 600 for api; api and web 1000 for proxy); proxy stops in 30 s, api in 35"
   }
 
   assert {
     condition = {
       for c in jsondecode(aws_ecs_task_definition.worker.container_definitions) : c.name => try(c.startTimeout, null)
-    } == { "postgres-ca" = 60, "migrate" = 600, "api" = 900 }
+    } == { "postgres-ca" = 60, "migrate" = 600, "api" = 1000 }
     error_message = "the worker task gets the same start timeouts"
   }
 
@@ -742,6 +742,221 @@ run "keyring_accepted_at_0_7" {
   }
 }
 
+# The keyring may sit in secret_arns (recommended) or optional_secret_arns (still accepted, no
+# sunset). Either place produces the same container secret on api and worker; both is ambiguous.
+run "keyring_in_secret_arns_only" {
+  command = plan
+
+  variables {
+    image_version = "0.7.0"
+    secret_arns = {
+      database_url             = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-AbCdEf"
+      database_url_bypass_rls  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-owner-AbCdEf"
+      postgres_app_password    = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/app-password-AbCdEf"
+      redis_url                = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/redis-url-AbCdEf"
+      jwt_access_secret        = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/jwt-AbCdEf"
+      sdk_directory_hmac_key   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/sdk-hmac-AbCdEf"
+      api_key_encryption_key   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/api-key-enc-AbCdEf"
+      internal_service_token   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/internal-AbCdEf"
+      monitoring_scrape_token  = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/monitoring-scrape-token"
+      assignment_token_keyring = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/assignment-keys"
+    }
+  }
+
+  assert {
+    condition = alltrue([
+      for td in [aws_ecs_task_definition.edge, aws_ecs_task_definition.worker] : length([for c in jsondecode(td.container_definitions) : c if c.name == "api"]) == 1
+    ])
+    error_message = "each task definition has exactly one api container, so the assertion below is not vacuous"
+  }
+
+  assert {
+    condition = alltrue([
+      for td in [aws_ecs_task_definition.edge, aws_ecs_task_definition.worker] : alltrue([
+        for c in jsondecode(td.container_definitions) : contains([for s in c.secrets : "${s.name}=${s.valueFrom}"], "SHEEPIT_ASSIGNMENT_TOKEN_KEYRING=arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/assignment-keys")
+        if c.name == "api"
+      ])
+    ])
+    error_message = "the keyring from secret_arns reaches the api container on the edge and the worker"
+  }
+}
+
+run "keyring_in_optional_secret_arns_only_is_unchanged" {
+  command = plan
+
+  variables {
+    image_version = "0.7.0"
+    optional_secret_arns = {
+      SHEEPIT_ASSIGNMENT_TOKEN_KEYRING = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/assignment-keys"
+    }
+  }
+
+  assert {
+    condition = alltrue([
+      for td in [aws_ecs_task_definition.edge, aws_ecs_task_definition.worker] : length([for c in jsondecode(td.container_definitions) : c if c.name == "api"]) == 1
+    ])
+    error_message = "each task definition has exactly one api container, so the assertion below is not vacuous"
+  }
+
+  assert {
+    condition = alltrue([
+      for td in [aws_ecs_task_definition.edge, aws_ecs_task_definition.worker] : alltrue([
+        for c in jsondecode(td.container_definitions) : contains([for s in c.secrets : "${s.name}=${s.valueFrom}"], "SHEEPIT_ASSIGNMENT_TOKEN_KEYRING=arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/assignment-keys")
+        if c.name == "api"
+      ])
+    ])
+    error_message = "the keyring from optional_secret_arns still reaches the api container on the edge and the worker"
+  }
+}
+
+run "keyring_in_both_places_is_refused" {
+  command = plan
+
+  variables {
+    image_version = "0.7.0"
+    secret_arns = {
+      database_url             = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-AbCdEf"
+      database_url_bypass_rls  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-owner-AbCdEf"
+      postgres_app_password    = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/app-password-AbCdEf"
+      redis_url                = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/redis-url-AbCdEf"
+      jwt_access_secret        = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/jwt-AbCdEf"
+      sdk_directory_hmac_key   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/sdk-hmac-AbCdEf"
+      api_key_encryption_key   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/api-key-enc-AbCdEf"
+      internal_service_token   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/internal-AbCdEf"
+      monitoring_scrape_token  = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/monitoring-scrape-token"
+      assignment_token_keyring = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/assignment-keys"
+    }
+    optional_secret_arns = {
+      SHEEPIT_ASSIGNMENT_TOKEN_KEYRING = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/assignment-keys"
+    }
+  }
+
+  expect_failures = [aws_ecs_service.edge]
+}
+
+# Same inputs as the refusal below with the optional entry removed: this one plans, so only the
+# both-set precondition can explain the refusal.
+run "keyring_in_secret_arns_with_optional_entry_removed_plans" {
+  command = plan
+
+  variables {
+    image_version = "0.7.0"
+    secret_arns = {
+      database_url             = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-AbCdEf"
+      database_url_bypass_rls  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-owner-AbCdEf"
+      postgres_app_password    = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/app-password-AbCdEf"
+      redis_url                = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/redis-url-AbCdEf"
+      jwt_access_secret        = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/jwt-AbCdEf"
+      sdk_directory_hmac_key   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/sdk-hmac-AbCdEf"
+      api_key_encryption_key   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/api-key-enc-AbCdEf"
+      internal_service_token   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/internal-AbCdEf"
+      monitoring_scrape_token  = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/monitoring-scrape-token"
+      assignment_token_keyring = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/assignment-keys"
+    }
+  }
+
+  assert {
+    condition = length([
+      for c in jsondecode(aws_ecs_task_definition.edge.container_definitions) : c
+      if c.name == "api" && length([for s in try(c.secrets, []) : s if s.name == "SHEEPIT_ASSIGNMENT_TOKEN_KEYRING"]) == 1
+    ]) == 1
+    error_message = "one keyring source plans cleanly: the keyring secret is on the api container exactly once"
+  }
+}
+
+# Different ARNs in the two places are just as ambiguous as the same ARN.
+run "keyring_in_both_places_with_different_arns_is_refused" {
+  command = plan
+
+  variables {
+    image_version = "0.7.0"
+    secret_arns = {
+      database_url             = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-AbCdEf"
+      database_url_bypass_rls  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-owner-AbCdEf"
+      postgres_app_password    = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/app-password-AbCdEf"
+      redis_url                = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/redis-url-AbCdEf"
+      jwt_access_secret        = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/jwt-AbCdEf"
+      sdk_directory_hmac_key   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/sdk-hmac-AbCdEf"
+      api_key_encryption_key   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/api-key-enc-AbCdEf"
+      internal_service_token   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/internal-AbCdEf"
+      monitoring_scrape_token  = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/monitoring-scrape-token"
+      assignment_token_keyring = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/assignment-keys"
+    }
+    optional_secret_arns = {
+      SHEEPIT_ASSIGNMENT_TOKEN_KEYRING = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/other-keys"
+    }
+  }
+
+  expect_failures = [aws_ecs_service.edge]
+}
+
+run "keyring_malformed_arn_is_refused" {
+  command = plan
+
+  variables {
+    image_version = "0.7.0"
+    secret_arns = {
+      database_url             = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-AbCdEf"
+      database_url_bypass_rls  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-owner-AbCdEf"
+      postgres_app_password    = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/app-password-AbCdEf"
+      redis_url                = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/redis-url-AbCdEf"
+      jwt_access_secret        = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/jwt-AbCdEf"
+      sdk_directory_hmac_key   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/sdk-hmac-AbCdEf"
+      api_key_encryption_key   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/api-key-enc-AbCdEf"
+      internal_service_token   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/internal-AbCdEf"
+      monitoring_scrape_token  = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/monitoring-scrape-token"
+      assignment_token_keyring = "not-an-arn"
+    }
+  }
+
+  expect_failures = [var.secret_arns]
+}
+
+# Optional SCIM tokens: accepted, api container only, absent by default (SCIM off).
+run "scim_tokens_reach_api_not_worker" {
+  command = plan
+
+  variables {
+    optional_secret_arns = {
+      SHEEPIT_SSO_SCIM_TOKEN      = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/scim-token"
+      SHEEPIT_SSO_SCIM_TOKEN_NEXT = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/scim-token-next"
+    }
+  }
+
+  assert {
+    condition = alltrue([
+      for td in [aws_ecs_task_definition.edge, aws_ecs_task_definition.worker] : length([for c in jsondecode(td.container_definitions) : c if c.name == "api"]) == 1
+    ])
+    error_message = "each task definition has exactly one api container, so the SCIM assertions are not vacuous"
+  }
+
+  assert {
+    condition = alltrue([
+      for c in jsondecode(aws_ecs_task_definition.edge.container_definitions) :
+      contains([for s in c.secrets : s.name], "SHEEPIT_SSO_SCIM_TOKEN") && contains([for s in c.secrets : s.name], "SHEEPIT_SSO_SCIM_TOKEN_NEXT")
+      if c.name == "api"
+    ])
+    error_message = "both SCIM tokens reach the edge api container"
+  }
+
+  assert {
+    condition = alltrue([
+      for c in jsondecode(aws_ecs_task_definition.worker.container_definitions) :
+      !contains([for s in c.secrets : s.name], "SHEEPIT_SSO_SCIM_TOKEN") && !contains([for s in c.secrets : s.name], "SHEEPIT_SSO_SCIM_TOKEN_NEXT")
+      if c.name == "api"
+    ])
+    error_message = "the worker never reads the SCIM tokens, so it does not receive them"
+  }
+
+  assert {
+    condition = alltrue([
+      for k in ["arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/scim-token", "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/scim-token-next"] :
+      contains(flatten([for st in jsondecode(aws_iam_role_policy.execution[0].policy).Statement : st.Resource]), k)
+    ])
+    error_message = "the execution role can read both SCIM parameters"
+  }
+}
+
 run "stale_ack_is_refused" {
   command = plan
 
@@ -1099,7 +1314,7 @@ run "grace_without_margin_is_refused" {
   command = plan
 
   variables {
-    health_check_grace_period_seconds = 900 # exactly migrate + api boot: no room for proxy start and ALB checks
+    health_check_grace_period_seconds = 1000 # exactly migrate + api boot: no room for proxy start and ALB checks
   }
 
   expect_failures = [aws_ecs_service.edge]
@@ -1422,5 +1637,314 @@ run "ops_tasks_follow_the_ca_and_maintenance_inputs" {
       strcontains(c.command[0], "/etc/sheepit/extra-ca.pem") if c.name == "postgres-ca"
     ])
     error_message = "the one-off init container writes the extra CA file"
+  }
+}
+
+# ── init-secrets one-off task: create-only secret generation, its own write-only role ─────────
+
+run "init_secrets_is_off_by_default" {
+  command = apply
+
+  assert {
+    condition     = length(aws_ecs_task_definition.init_secrets) == 0 && length(aws_iam_role.init_secrets) == 0 && output.ops_run_task.init_secrets == null
+    error_message = "without init_secrets_image there is no task definition, no role and a null output"
+  }
+}
+
+run "init_secrets_without_ssm_targets_is_refused" {
+  command = plan
+
+  variables {
+    init_secrets_image = "registry.example.invalid/mirror/aws-cli:2"
+    secret_arns = {
+      database_url            = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-AbCdEf"
+      database_url_bypass_rls = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-owner-AbCdEf"
+      postgres_app_password   = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/app-password-AbCdEf"
+      redis_url               = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/redis-url-AbCdEf"
+      jwt_access_secret       = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/jwt-AbCdEf"
+      sdk_directory_hmac_key  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/sdk-hmac-AbCdEf"
+      api_key_encryption_key  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/api-key-enc-AbCdEf"
+      internal_service_token  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/internal-AbCdEf"
+      monitoring_scrape_token = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/monitoring-AbCdEf"
+    }
+  }
+
+  expect_failures = [aws_ecs_task_definition.init_secrets]
+}
+
+run "init_secrets_task_and_iam_scoping" {
+  command = apply
+
+  # Every mocked aws_iam_role shares one ARN, so without a distinct one "its own role" proves nothing.
+  override_resource {
+    target = aws_iam_role.init_secrets[0]
+    values = { arn = "arn:aws:iam::111122223333:role/sheepit-init-secrets-distinct" }
+  }
+
+  variables {
+    init_secrets_image = "registry.example.invalid/mirror/aws-cli:2"
+    kms_key_arn        = "arn:aws:kms:us-east-1:111122223333:key/00000000-0000-0000-0000-000000000000"
+    secret_arns = {
+      database_url            = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/database-url"
+      database_url_bypass_rls = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/database-url-owner"
+      postgres_app_password   = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/postgres-app-password"
+      redis_url               = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/redis-url"
+      jwt_access_secret       = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/jwt-access-secret"
+      sdk_directory_hmac_key  = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/sdk-directory-hmac-key"
+      api_key_encryption_key  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/api-key-enc-AbCdEf"
+      internal_service_token  = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/internal-service-token"
+      monitoring_scrape_token = "arn:aws:ssm:us-east-1:111122223333:parameter/flat-name"
+    }
+    optional_secret_arns = {
+      MFA_ENCRYPTION_KEY = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/mfa-encryption-key"
+      SMTP_PASS          = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/smtp-pass"
+    }
+  }
+
+  assert {
+    condition = {
+      for l in split("\n", { for e in jsondecode(aws_ecs_task_definition.init_secrets[0].container_definitions)[0].environment : e.name => e.value }["INIT_SECRETS_PARAMETERS"]) :
+      split("=", l)[0] => split("=", l)[1]
+      } == {
+      DATABASE_URL           = "/sheepit/prod/database-url"
+      INTERNAL_SERVICE_TOKEN = "/sheepit/prod/internal-service-token"
+      JWT_ACCESS_SECRET      = "/sheepit/prod/jwt-access-secret"
+      MFA_ENCRYPTION_KEY     = "/sheepit/prod/mfa-encryption-key"
+      POSTGRES_APP_PASSWORD  = "/sheepit/prod/postgres-app-password"
+      SDK_DIRECTORY_HMAC_KEY = "/sheepit/prod/sdk-directory-hmac-key"
+    }
+    error_message = "only random secrets held as hierarchical SSM parameters are generated: not Secrets Manager ones, flat names, the owner URL, redis, or SMTP"
+  }
+
+  assert {
+    condition = jsondecode(aws_iam_role_policy.init_secrets[0].policy).Statement == [
+      {
+        Sid    = "CreateInstallParameters"
+        Effect = "Allow"
+        Action = ["ssm:PutParameter"]
+        Resource = [
+          "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/database-url",
+          "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/internal-service-token",
+          "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/jwt-access-secret",
+          "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/mfa-encryption-key",
+          "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/postgres-app-password",
+          "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/sdk-directory-hmac-key",
+        ]
+      },
+      {
+        Sid      = "CheckParametersExist"
+        Effect   = "Allow"
+        Action   = ["ssm:DescribeParameters"]
+        Resource = "*"
+      },
+      {
+        Sid       = "NoParameterPolicies"
+        Effect    = "Deny"
+        Action    = "ssm:PutParameter"
+        Resource  = "*"
+        Condition = { StringEquals = { "ssm:Policies" = ["true"] } }
+      },
+      {
+        Sid      = "NoResourcePoliciesNoDeletes"
+        Effect   = "Deny"
+        Action   = ["ssm:PutResourcePolicy", "ssm:DeleteParameter", "ssm:DeleteParameters"]
+        Resource = "*"
+      },
+      {
+        Sid       = "EncryptViaParameterStore"
+        Effect    = "Allow"
+        Action    = ["kms:Encrypt"]
+        Resource  = ["arn:aws:kms:us-east-1:111122223333:key/00000000-0000-0000-0000-000000000000"]
+        Condition = { StringEquals = { "kms:ViaService" = "ssm.us-east-1.amazonaws.com" } }
+      },
+    ]
+    error_message = "the task role holds PutParameter on exactly the generated parameters and kms:Encrypt through Parameter Store, plus the metadata-only DescribeParameters read and the two explicit Denies of secrets-operator-policy.json (no parameter policies, no resource policies, no deletes), nothing else"
+  }
+
+  assert {
+    condition     = !strcontains(aws_iam_role_policy.execution[0].policy, "PutParameter") && !strcontains(aws_iam_role_policy.execution[0].policy, "DescribeParameters") && !strcontains(aws_iam_role_policy.execution[0].policy, "ssm:Delete")
+    error_message = "the execution role never holds an ssm write (or the metadata read the init-secrets role gets)"
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for c in jsondecode(aws_ecs_task_definition.init_secrets[0].container_definitions) : [
+        c.image == "registry.example.invalid/mirror/aws-cli:2",
+        !strcontains(join(" ", c.command), "--overwrite"),
+        strcontains(join(" ", c.command), "ssm put-parameter"),
+        !contains(keys(c), "secrets"),
+        { for e in c.environment : e.name => e.value }["INIT_SECRETS_DATABASE_URL_TEMPLATE"] == output.database_url_formats.database_url,
+      ]
+    ]))
+    error_message = "the container runs the create-only script (no --overwrite), injects no secret, and builds DATABASE_URL in the database_url_formats shape"
+  }
+
+  assert {
+    condition     = aws_ecs_task_definition.init_secrets[0].task_role_arn == "arn:aws:iam::111122223333:role/sheepit-init-secrets-distinct" && aws_ecs_task_definition.init_secrets[0].task_role_arn != aws_iam_role.execution[0].arn && aws_iam_role.init_secrets[0].name == "sheepit-init-secrets" && aws_iam_role_policy.init_secrets[0].role == aws_iam_role.init_secrets[0].id
+    error_message = "the task runs as its own role, never the services' task role"
+  }
+
+  assert {
+    condition     = output.ops_run_task.init_secrets.family == "sheepit-init-secrets" && output.ops_run_task.init_secrets.container == "init-secrets" && output.ops_run_task.init_secrets.log_stream_prefix == "init-secrets/init-secrets/"
+    error_message = "ops_run_task names the init-secrets family, container and its own log prefix"
+  }
+
+  assert {
+    condition     = !startswith(aws_ecs_task_definition.init_secrets[0].family, "sheepit-ops-") && !startswith(output.ops_run_task.init_secrets.log_stream_prefix, "ops/")
+    error_message = "the init-secrets family and log prefix stay outside the <prefix>-ops-* and ops/ patterns an ops operator is granted: RunTask there would run arbitrary shell as the write-capable role"
+  }
+
+  assert {
+    condition     = jsondecode(aws_ecs_task_definition.init_secrets[0].container_definitions)[0].logConfiguration.options["awslogs-stream-prefix"] == "init-secrets"
+    error_message = "the container logs under its own stream prefix"
+  }
+
+  assert {
+    condition     = join(" ", output.ops_run_task.init_secrets.not_generated) == "API_KEY_ENCRYPTION_KEY MONITORING_SCRAPE_TOKEN" && { for e in jsondecode(aws_ecs_task_definition.init_secrets[0].container_definitions)[0].environment : e.name => e.value }["INIT_SECRETS_NOT_GENERATED"] == "API_KEY_ENCRYPTION_KEY MONITORING_SCRAPE_TOKEN"
+    error_message = "secrets the module points a service at but cannot generate (Secrets Manager or flat SSM ARNs) are named, not silently dropped, in the output and the task environment"
+  }
+}
+
+run "init_secrets_image_in_private_ecr_joins_the_pull_grant" {
+  command = apply
+
+  variables {
+    image_registry     = "111122223333.dkr.ecr.us-east-1.amazonaws.com/sheepit"
+    init_secrets_image = "111122223333.dkr.ecr.us-east-1.amazonaws.com/tools/aws-cli:2"
+    secret_arns = {
+      database_url            = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-AbCdEf"
+      database_url_bypass_rls = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-owner-AbCdEf"
+      postgres_app_password   = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/postgres-app-password"
+      redis_url               = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/redis-url-AbCdEf"
+      jwt_access_secret       = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/jwt-AbCdEf"
+      sdk_directory_hmac_key  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/sdk-hmac-AbCdEf"
+      api_key_encryption_key  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/api-key-enc-AbCdEf"
+      internal_service_token  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/internal-AbCdEf"
+      monitoring_scrape_token = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/monitoring-AbCdEf"
+    }
+  }
+
+  assert {
+    condition     = contains(flatten([for st in jsondecode(aws_iam_role_policy.execution[0].policy).Statement : st.Sid == "EcrPullSheepitImages" ? st.Resource : []]), "arn:aws:ecr:us-east-1:111122223333:repository/tools/aws-cli")
+    error_message = "an init-secrets image in the install's private ECR is pullable by the execution role"
+  }
+
+  assert {
+    condition     = { for e in jsondecode(aws_ecs_task_definition.init_secrets[0].container_definitions)[0].environment : e.name => e.value }["INIT_SECRETS_PARAMETERS"] == "POSTGRES_APP_PASSWORD=/sheepit/prod/postgres-app-password"
+    error_message = "without an SSM database_url only the password is generated, never a URL"
+  }
+}
+
+run "init_secrets_image_in_ecr_with_a_non_ecr_mirror_still_gets_a_pull_grant" {
+  command = apply
+
+  variables {
+    image_registry     = "registry.example.invalid/mirror"
+    init_secrets_image = "111122223333.dkr.ecr.us-east-1.amazonaws.com/tools/aws-cli:2"
+    secret_arns = {
+      database_url            = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-AbCdEf"
+      database_url_bypass_rls = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/database-url-owner-AbCdEf"
+      postgres_app_password   = "arn:aws:ssm:us-east-1:111122223333:parameter/sheepit/prod/postgres-app-password"
+      redis_url               = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/redis-url-AbCdEf"
+      jwt_access_secret       = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/jwt-AbCdEf"
+      sdk_directory_hmac_key  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/sdk-hmac-AbCdEf"
+      api_key_encryption_key  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/api-key-enc-AbCdEf"
+      internal_service_token  = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/internal-AbCdEf"
+      monitoring_scrape_token = "arn:aws:secretsmanager:us-east-1:111122223333:secret:sheepit/monitoring-AbCdEf"
+    }
+  }
+
+  assert {
+    condition = [for st in jsondecode(aws_iam_role_policy.execution[0].policy).Statement : st if st.Sid == "EcrPullSheepitImages"][0].Resource == [
+      "arn:aws:ecr:us-east-1:111122223333:repository/tools/aws-cli",
+    ]
+    error_message = "a non-ECR image_registry with an ECR init-secrets image grants the pull of exactly that repository"
+  }
+
+  assert {
+    condition     = length([for st in jsondecode(aws_iam_role_policy.execution[0].policy).Statement : st if st.Sid == "EcrAuthorizationToken"]) == 1
+    error_message = "the registry-wide token statement accompanies the pull grant"
+  }
+}
+
+# The api health check kills a container ~400 s after it starts (startPeriod 300, the ECS
+# maximum, + 10 retries x 10 s); a longer boot budget would wait for a container already dead.
+run "api_boot_timeout_above_the_health_check_ceiling_is_refused" {
+  command = plan
+
+  variables {
+    api_boot_timeout_seconds          = 401
+    health_check_grace_period_seconds = 1200
+  }
+
+  expect_failures = [var.api_boot_timeout_seconds]
+}
+
+run "api_boot_timeout_at_the_health_check_ceiling_is_accepted" {
+  command = plan
+
+  variables {
+    api_boot_timeout_seconds = 400
+  }
+
+  assert {
+    condition     = one([for c in jsondecode(aws_ecs_task_definition.edge.container_definitions) : c.startTimeout if c.name == "api"]) == 1000
+    error_message = "at the 400 s ceiling the api startTimeout is migrate (600) + boot (400)"
+  }
+}
+
+run "lock_wait_below_the_floor_is_refused" {
+  command = plan
+
+  variables {
+    api_environment = { BOOT_SCHEMA_LOCK_WAIT_MS = "0" }
+  }
+
+  expect_failures = [var.api_environment]
+}
+
+run "lock_wait_above_the_ecs_ceiling_is_refused" {
+  command = plan
+
+  variables {
+    api_environment = { BOOT_SCHEMA_LOCK_WAIT_MS = "300001" }
+  }
+
+  expect_failures = [var.api_environment]
+}
+
+run "ip_rate_limit_out_of_range_is_refused" {
+  command = plan
+
+  variables {
+    api_environment = { SHEEPIT_IP_RATE_LIMIT_ANON_PER_MIN = "0" }
+  }
+
+  expect_failures = [var.api_environment]
+}
+
+run "new_optional_api_keys_pass_through_to_the_api_container" {
+  command = plan
+
+  variables {
+    api_environment = {
+      SHEEPIT_IP_RATE_LIMIT_ANON_PER_MIN   = "500"
+      SHEEPIT_IP_RATE_LIMIT_AUTHED_PER_MIN = "5000"
+      INGEST_SERVER_ASSIGNMENT_STAMPING    = "true"
+      BOOT_SCHEMA_LOCK_WAIT_MS             = "120000"
+    }
+  }
+
+  assert {
+    condition = {
+      for k, v in one([for c in jsondecode(aws_ecs_task_definition.edge.container_definitions) : { for e in c.environment : e.name => e.value } if c.name == "api"]) : k => v
+      if contains(["SHEEPIT_IP_RATE_LIMIT_ANON_PER_MIN", "SHEEPIT_IP_RATE_LIMIT_AUTHED_PER_MIN", "INGEST_SERVER_ASSIGNMENT_STAMPING", "BOOT_SCHEMA_LOCK_WAIT_MS"], k)
+      } == {
+      SHEEPIT_IP_RATE_LIMIT_ANON_PER_MIN   = "500"
+      SHEEPIT_IP_RATE_LIMIT_AUTHED_PER_MIN = "5000"
+      INGEST_SERVER_ASSIGNMENT_STAMPING    = "true"
+      BOOT_SCHEMA_LOCK_WAIT_MS             = "120000"
+    }
+    error_message = "each new optional api key reaches the api container's environment unchanged"
   }
 }

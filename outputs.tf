@@ -56,7 +56,7 @@ output "task_role_policy_json" {
 output "database_url_formats" {
   description = "The exact connection-string shape each database secret must hold. Replace <...> with the real value, percent-encoding any character a URL reserves."
   value = {
-    database_url            = "postgresql://goatech_app_login:<POSTGRES_APP_PASSWORD>@${var.db_host}:${var.db_port}/${var.db_name}?sslmode=verify-full&sslrootcert=${local.ca_file}"
+    database_url            = local.app_database_url_template
     database_url_bypass_rls = "postgresql://<owner user>:<owner password>@${var.db_host}:${var.db_port}/${var.db_name}?sslmode=verify-full&sslrootcert=${local.ca_file}"
   }
 }
@@ -96,5 +96,13 @@ output "ops_run_task" {
       container           = "script"
       log_stream_prefix   = "ops/script/"
     }
+    # The create-only secret generator (README "init-secrets"); null unless init_secrets_image is set.
+    init_secrets = local.init_secrets_enabled ? {
+      family              = aws_ecs_task_definition.init_secrets[0].family
+      task_definition_arn = aws_ecs_task_definition.init_secrets[0].arn
+      container           = "init-secrets"
+      log_stream_prefix   = "init-secrets/init-secrets/"
+      not_generated       = local.init_not_generated
+    } : null
   }
 }

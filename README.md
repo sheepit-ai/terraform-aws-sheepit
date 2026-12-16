@@ -20,7 +20,7 @@ pass as `image_version`. A published tag is never moved or deleted.
 
 ```hcl
 module "sheepit" {
-  source = "git::https://github.com/sheepit-ai/terraform-aws-sheepit.git?ref=v0.8.0"
+  source = "git::https://github.com/sheepit-ai/terraform-aws-sheepit.git?ref=v0.10.0"
   # inputs below
 }
 ```
@@ -65,6 +65,69 @@ The module never creates `aws_lb`, `aws_lb_listener`, a database, a cache, a VPC
 resource, a WAF, a KMS key, a VPC endpoint or a backup plan, and it has no data source that reads a
 secret. A test enforces each of those.
 
+## First deploy checklist
+
+Do these in order on a new install. Each step needs the one before it.
+
+1. **Create the database and its owner.** Connect as the RDS master user once, and create a
+   dedicated owner role and a database it owns. The role takes exactly these attributes:
+   `LOGIN CREATEROLE CREATEDB`, and not `SUPERUSER`, not `BYPASSRLS`. Its password is the one in
+   the owner connection strings (`database_url_bypass_rls`, `migrate_database_url`). Never use the
+   master user as the owner:
+   - **`CREATEDB` is required.** The migration step re-asserts the app role with an `ALTER ROLE`
+     that names `NOCREATEDB` (`byoc-app-role.ts` in the database bootstrap), and PostgreSQL
+     requires the connecting role to hold the `CREATEDB` attribute to change that one. An owner
+     without it fails the first migration at that statement.
+   - **The master user is a poor owner.** It is a member of `rds_superuser`, which is far more
+     than the install needs, so the owner credential would also be a near-superuser credential.
+     And when RDS manages the master password in Secrets Manager, that password rotates on a
+     schedule while ECS reads secrets only at task start: running tasks keep the old password and
+     every new connection fails until the next deployment, which is an outage.
+
+   A fresh install runs a read-only owner preflight before the migration touches anything, and it
+   refuses an owner that cannot proceed (the bootstrap README, `bootstrap/README.md` in the
+   Sheepit source, describes what it checks).
+
+2. **Write the secrets.** Generate each value the [Secret contract](#secret-contract) table marks
+   as generated (its Generate column gives the command), and write the ones you supply yourself
+   (the connection strings, the Redis URL, the keyring, the CA bundle), or run the
+   [init-secrets task](#init-secrets) for the random values.
+   [Who writes the secrets](#who-writes-the-secrets) says who may do it. The Secret contract
+   table says what each contract value must look like; `API_KEY_ENCRYPTION_KEY` and the other
+   values outside it are in the table at the top of [Secrets](#secrets).
+3. **`terraform apply`** (or `tofu apply`) with the secret ARNs in `secret_arns`. The first rollout
+   runs the migration, then starts the api and worker.
+4. **Grant the first install admin.** Sign in once with the account that should have it, then run
+   the one-off task in [Grant the first install admin](#grant-the-first-install-admin). Until you do,
+   nobody sees the Admin area.
+5. **Set up Entra SSO and SCIM** from Admin, Connect guides, once the admin account exists.
+   `SHEEPIT_SSO_SCIM_TOKEN` is optional and SCIM stays off while it is unset.
+
+### Never change after the first deploy
+
+These values are bound to data that already exists. Changing one is not a rotation, it is damage:
+
+- **`SDK_DIRECTORY_HMAC_KEY`.** The API refuses to boot on a different key, and it would void
+  every erasure tombstone.
+- **`API_KEY_ENCRYPTION_KEY`.** Losing or changing it loses every stored API key.
+- **Existing keys in the assignment-token keyring.** Append only: add a new key and make it
+  active, and keep every old one, because offline configs have no expiry and a restore needs the
+  original keyring.
+- **The database owner's attributes** (`LOGIN CREATEROLE CREATEDB`, and the absence of
+  `SUPERUSER` and `BYPASSRLS`). They decide which row-level-security variant the first migration
+  freezes into `schema_version.owner_bypasses_rls`, and `db:deploy` refuses to run when a later
+  probe disagrees with the recorded value.
+
+### Row-level security variant
+
+The migration probes whether the owner role bypasses RLS and applies one of two variants of the
+same tenant isolation: `FORCE ROW LEVEL SECURITY` retained when the owner already bypasses RLS, or
+`NO FORCE` when it does not (the usual managed-Postgres owner, stages
+`24-owner-rls-force-retained` and `25-owner-rls-noforce-managed` and their later pairs, chosen by
+`owner-rls-capability`). Staging installs run the NO FORCE variant. The reference production
+install runs FORCE. Isolation is the same under both; do not try to make staging match production
+by changing the owner's attributes, because of the last item above.
+
 ## Before you apply
 
 1. **Images in your registry.** Mirror `sheepit-proxy`, `sheepit-web-byoc`, `sheepit-api` and
@@ -72,9 +135,11 @@ secret. A test enforces each of those.
    with `image_digests`** (the digests are in the release manifest): a tag can be moved, and these
    containers start holding every secret below. A private ECR mirror gets a pull grant scoped to
    those four repositories; any other registry gets no IAM from this module.
-2. **Postgres 17** with TLS, an owner role holding `CREATEROLE` and `CREATEDB` (no superuser or
-   `BYPASSRLS` needed), and the regional CA bundle for `db_ca_bundle_pem` (the regional one: the
-   global bundle does not fit in a task definition).
+2. **Postgres 17** with TLS, a **dedicated owner role** created with `LOGIN CREATEROLE CREATEDB`
+   (no superuser or `BYPASSRLS` needed), and the regional CA bundle for `db_ca_bundle_pem` (the
+   regional one: the global bundle does not fit in a task definition). Do not use the RDS master
+   user as the owner, and do not leave out `CREATEDB`: the reasons are in step 1 of
+   [First deploy](#first-deploy-checklist).
 3. **Redis** with TLS (`rediss://`), persistence, and `maxmemory-policy noeviction`. The API refuses
    to start on a BYOC install without it.
 4. **Secrets**, as Secrets Manager secrets or SSM SecureString parameters, passed by full ARN.
@@ -112,8 +177,10 @@ secret. A test enforces each of those.
    `*Rule*` on your listeners, `elasticloadbalancing:DescribeListeners`,
    `DescribeLoadBalancers` and `DescribeLoadBalancerAttributes`, `logs:CreateLogGroup` and
    `logs:PutRetentionPolicy` (unless you pass a log group), `iam:CreateRole` / `iam:PutRolePolicy`
-   (unless you pass both roles), and `iam:PassRole` on the two roles, conditioned on
-   `iam:PassedToService = ecs-tasks.amazonaws.com`. A created task role trusts
+   (unless you pass both roles; a third role, for the init-secrets task, is always created when you
+   set `init_secrets_image`, so it needs `iam:CreateRole` / `iam:PutRolePolicy` either way), and
+   `iam:PassRole` on the two roles (and on the init-secrets role, at install time only, see
+   [init-secrets](#init-secrets)), conditioned on `iam:PassedToService = ecs-tasks.amazonaws.com`. A created task role trusts
    `ecs-tasks.amazonaws.com` only under `aws:SourceAccount` and `aws:SourceArn`
    (`arn:<partition>:ecs:<region>:<account>:*`), as AWS documents for task roles; a created
    execution role only under `aws:SourceAccount`, because AWS documents no `aws:SourceArn` for
@@ -127,18 +194,19 @@ secret. A test enforces each of those.
 Terraform state. A Secrets Manager ARN must be the full ARN (with its random suffix) and no
 JSON-key suffix; the secret holds a plain string.
 
-| Input key                 | Variable on the container | Holds                                                  | Class |
-| ------------------------- | ------------------------- | ------------------------------------------------------ | ----- |
-| `database_url`            | `DATABASE_URL` (api)      | app-role connection string, see `database_url_formats` | C     |
-| `database_url_bypass_rls` | `DATABASE_URL_BYPASS_RLS` | owner connection string                                | C     |
-| `migrate_database_url`    | `DATABASE_URL` (migrate)  | owner connection string; defaults to the one above     | C     |
-| `postgres_app_password`   | `POSTGRES_APP_PASSWORD`   | the password migrate gives `goatech_app_login`         | C     |
-| `redis_url`               | `REDIS_URL`               | `rediss://…` (it can carry an AUTH token)              | B     |
-| `jwt_access_secret`       | `JWT_ACCESS_SECRET`       | signing key; rotating it signs everyone out            | B     |
-| `sdk_directory_hmac_key`  | `SDK_DIRECTORY_HMAC_KEY`  | **never rotate, never lose**                           | A     |
-| `api_key_encryption_key`  | `API_KEY_ENCRYPTION_KEY`  | **never rotate, never lose**                           | A     |
-| `internal_service_token`  | `INTERNAL_SERVICE_TOKEN`  | internal diagnostics token                             | B     |
-| `monitoring_scrape_token` | `MONITORING_SCRAPE_TOKEN` | `/health/operability` and Prometheus scrape token      | B     |
+| Input key                  | Variable on the container          | Holds                                                                                             | Class |
+| -------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------- | ----- |
+| `database_url`             | `DATABASE_URL` (api)               | app-role connection string, see `database_url_formats`                                            | C     |
+| `database_url_bypass_rls`  | `DATABASE_URL_BYPASS_RLS`          | owner connection string                                                                           | C     |
+| `migrate_database_url`     | `DATABASE_URL` (migrate)           | owner connection string; defaults to the one above                                                | C     |
+| `assignment_token_keyring` | `SHEEPIT_ASSIGNMENT_TOKEN_KEYRING` | the assignment-token keyring (required from 0.7.0; or set under `optional_secret_arns`, not both) | C     |
+| `postgres_app_password`    | `POSTGRES_APP_PASSWORD`            | the password migrate gives `goatech_app_login`                                                    | C     |
+| `redis_url`                | `REDIS_URL`                        | `rediss://…` (it can carry an AUTH token)                                                         | B     |
+| `jwt_access_secret`        | `JWT_ACCESS_SECRET`                | signing key; rotating it signs everyone out                                                       | B     |
+| `sdk_directory_hmac_key`   | `SDK_DIRECTORY_HMAC_KEY`           | **never rotate, never lose**                                                                      | A     |
+| `api_key_encryption_key`   | `API_KEY_ENCRYPTION_KEY`           | **never rotate, never lose**                                                                      | A     |
+| `internal_service_token`   | `INTERNAL_SERVICE_TOKEN`           | internal diagnostics token                                                                        | B     |
+| `monitoring_scrape_token`  | `MONITORING_SCRAPE_TOKEN`          | `/health/operability` and Prometheus scrape token                                                 | B     |
 
 - **Class A** cannot be rotated: a changed `SDK_DIRECTORY_HMAC_KEY` voids every erasure tombstone
   (the API refuses to boot on a mismatch, which presents as a crash-looping service), and losing
@@ -152,19 +220,47 @@ JSON-key suffix; the secret holds a plain string.
   start with an error that does not mention KMS.
 
 `optional_secret_arns` adds `SMTP_USER`, `SMTP_PASS`, `SHEEPIT_SSO_CLIENT_SECRET`,
-`SHEEPIT_SSO_REFRESH_TOKEN_KEY`, `MFA_ENCRYPTION_KEY`, `SHEEPIT_ASSIGNMENT_TOKEN_KEYRING`, `SHEEPIT_ALERT_WEBHOOK_URL` or
-`SHEEPIT_LICENCE`. `api_environment` takes the non-secret optional settings the install runbook
+`SHEEPIT_SSO_REFRESH_TOKEN_KEY`, `MFA_ENCRYPTION_KEY`, `SHEEPIT_ASSIGNMENT_TOKEN_KEYRING`, `SHEEPIT_ALERT_WEBHOOK_URL`,
+`SHEEPIT_LICENCE`, `SHEEPIT_SSO_SCIM_TOKEN` or `SHEEPIT_SSO_SCIM_TOKEN_NEXT`. The two SCIM tokens are
+optional and reach the api container only (the worker never reads them); SCIM stays off while they
+are unset. `api_environment` takes the non-secret optional settings the install runbook
 documents (SMTP host and sender, SSO issuer and client id, retention, alert sinks, signup policy,
 `SHEEPIT_UPDATE_CHECK=off` to keep the install from ever contacting the vendor); anything else is
 refused at plan time. `SHEEPIT_UPDATE_CHECK` accepts only `off` (or blank): the api treats any other
 value as unset, so a value such as `false` is refused rather than silently ignored.
 
+Four more optional keys, all blank-means-default:
+
+- `SHEEPIT_IP_RATE_LIMIT_ANON_PER_MIN` (default 100) and `SHEEPIT_IP_RATE_LIMIT_AUTHED_PER_MIN`
+  (default 1000) set the per-client-IP request ceilings per minute. Raise them when many devices
+  share one public address (carrier NAT, an office egress), and only once the client address
+  resolves correctly (`TRUST_PROXY_HOPS` / `TRUSTED_PROXIES`); otherwise every request counts
+  against the load balancer's address. The module refuses a value outside 1 to 10000000.
+- `INGEST_SERVER_ASSIGNMENT_STAMPING` (`true`, `false`, `1`, `0`; default off) credits server events
+  to the user's experiment variant. Set it on only after every api and worker task runs a release
+  that accepts `server_resolved`, that is, after the deployment that rolls out the new image has
+  finished; an older task quarantines a stamped row.
+- `BOOT_SCHEMA_LOCK_WAIT_MS` is how long a booting task waits for the schema lock, in milliseconds.
+  The module refuses a value outside `30000` to `300000`: the ECS api health check gives a starting
+  task about 400 seconds, so a longer wait would be replaced while it still holds the lock; each
+  lock wait is ~5 s, so below 30 s a short blocker can make boot exit and ECS replace the task in
+  a loop.
+- **Upgrading from 0.8:** `api_boot_timeout_seconds` now accepts at most `400` (it accepted `900`).
+  A tfvars value above 400 is refused at plan time; drop it or set 400 — a longer boot budget only
+  waited for a container the health check had already killed. Its default also moved from `300`
+  to `400`, so `health_check_grace_period_seconds` must now be at least `1120`
+  (`migrate_timeout_seconds` + `api_boot_timeout_seconds` + 120): a 0.8 tfvars that pinned the grace
+  period at `1020` fails the plan — raise it to `1120` or drop it to take the default.
+
 Keep the assignment-token keyring in a protected, durable secret. Every api and worker
 task needs the same value, and database restore requires the original keyring.
 Change its active key ID only while retaining old decrypt keys; offline configs have
 no expiry. The module passes its ARN to ECS and never creates or reads the secret value.
-From 0.7.0 on it is required, and the plan refuses an `image_version` of 0.7.0 or later unless
-`optional_secret_arns` contains it: add its ARN before applying `image_version = "0.7.0"`.
+From 0.7.0 on it is required, and the plan refuses an `image_version` of 0.7.0 or later without it.
+Set it as `secret_arns.assignment_token_keyring` (recommended) or, as before, under
+`optional_secret_arns["SHEEPIT_ASSIGNMENT_TOKEN_KEYRING"]`; both locations stay valid with no sunset,
+so an existing install changes nothing. Setting both is refused as ambiguous. Add its ARN before
+applying `image_version = "0.7.0"`.
 `SHEEPIT_UPDATE_MANIFEST_URL` must be an `https://` URL; the signed manifest's signature, not the
 transport, is what the install trusts. Any other value does not stop the api from booting: the
 update check reports `env_invalid`, the Updates section shows a warning, and no check runs until it
@@ -183,6 +279,157 @@ database's CA is `db_ca_bundle_pem`, not this.
 The two connection strings must take exactly the shape output `database_url_formats` prints:
 `?sslmode=verify-full&sslrootcert=/etc/sheepit/postgres-ca.pem`, with the password
 percent-encoded.
+
+### Secret contract
+
+Generated from the contract the API enforces at boot (`SECRET_CONTRACT`), so it cannot drift. Edit
+the contract, then run `pnpm byoc:secrets-table` in the release source; do not edit the table.
+These are the free-form secrets the API screens for placeholders. The connection strings, Redis URL
+and keyring above are not in it.
+
+<!-- prettier-ignore-start -->
+<!-- secrets-table:begin generated from SECRET_CONTRACT (config-contract-secrets.ts); run `pnpm byoc:secrets-table` -->
+| Variable                      | Tier                                          | What it is                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Format                                                                                                                                                                                                                                                            | Generate                                | Must match                                                                                                                           | Rotation                                                                                                                                                                                                                               | When missing                                                         | Where it is read                                                                                                                                                         |
+| ----------------------------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `JWT_ACCESS_SECRET`           | REQUIRED                                      | Signing secret for access tokens. At least 32 characters. Generate with: openssl rand -hex 32                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | At least 32 characters. Refused on a first boot (a warning on an install that has already booted) if it contains changeme, change-me or change_me (any case), set-by, placeholder, replace-me, your-, example or xxxxx, or has fewer than 10 distinct characters. | `openssl rand -hex 32`                  | Every API and worker process of the install, the same value.                                                                         | Change it and restart every process. Access tokens signed with the old value stop verifying (they last 15 minutes) and every device's /v1/config validator changes once. Refresh tokens are stored in the database and are unaffected. | The API refuses to start.                                            | lib/jwt.ts signs and verifies with it; lib/config-subkeys.ts derives subkeys from it. Used as given, never stored.                                                       |
+| `SDK_DIRECTORY_HMAC_KEY`      | REQUIRED                                      | Stable SDK directory suppression key, at least 32 characters. Generate once with openssl rand -hex 32 before upgrading to 0.5.0. Preserve across backup/restore and JWT rotation; changing this key requires a suppression migration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | At least 32 characters. Refused on a first boot (a warning on an install that has already booted) if it contains changeme, change-me or change_me (any case), set-by, placeholder, replace-me, your-, example or xxxxx, or has fewer than 10 distinct characters. | `openssl rand -hex 32`                  | Every API and worker process, and every restore of this database: it must be the key that produced the stored SDK directory digests. | Do not rotate. A different key refuses to boot (the stored fingerprint no longer matches) and would void every suppression tombstone. Changing it needs a suppression migration.                                                       | The API refuses to start.                                            | lib/sdk-directory-identity.ts keys an HMAC with it, byte for byte (never trimmed). Only a fingerprint is stored (lib/sdk-directory-key-guard.ts); the key itself is not. |
+| `INTERNAL_SERVICE_TOKEN`      | OPTIONAL_DECLARED_OFF                         | Shared secret, at least 32 characters. Absent ⇒ every /internal/\* request answers 401.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | At least 32 characters. Refused on a first boot (a warning on an install that has already booted) if it contains changeme, change-me or change_me (any case), set-by, placeholder, replace-me, your-, example or xxxxx, or has fewer than 10 distinct characters. | `openssl rand -hex 32`                  | Every caller of /internal/\*, which sends it as `Authorization: Bearer lp_internal_<value>`.                                         | Change it, restart the API, and update the callers in the same change; the old value is rejected at once.                                                                                                                              | Every /internal/\* request answers 401 (the endpoints are not open). | plugins/internal-auth.ts. The variable holds the bare secret and the lp_internal_ prefix is added on the wire, so the prefix is NOT stored in the variable.              |
+| `MONITORING_SCRAPE_TOKEN`     | hosted: OPTIONAL_DECLARED_OFF; byoc: REQUIRED | Bearer token gating /health/operability and /health/prometheus (byoc only — deliberately separate from INTERNAL_SERVICE_TOKEN, which also opens /health/timing, /health/startup's config inventory, /health/metrics, /health/pipeline, /health/payments and /internal/echo-ip). REQUIRED under byoc: the install bundle generates and wires it exactly like INTERNAL_SERVICE_TOKEN, so an install that omits it fails to boot rather than serving scheduler cadences and Redis internals anonymously. Absent under hosted ⇒ unused; those two routes stay INTERNAL_SERVICE_TOKEN-gated there. Generation convention (not a wire-format requirement — plugins/monitoring-auth.ts compares the raw value) is an lp_mon_ prefix, so the token stays identifiable to a secret scanner or a human reading a pasted config. | At least 32 characters, conventionally lp_mon_ followed by 64 hex characters. The placeholder screen looks at what follows lp_mon_, so the prefix cannot make a weak value pass. Same refusal and warning rule as the other secrets.                              | `echo "lp_mon_$(openssl rand -hex 32)"` | The monitoring scraper's bearer credential, sent as given.                                                                           | Change it, restart the API, and update the scraper in the same change; the old value is rejected at once.                                                                                                                              | Under byoc the API refuses to start. Under hosted it is unused.      | plugins/monitoring-auth.ts compares the raw value. The lp_mon_ prefix is part of the stored value (unlike lp_internal_, which is added on the wire).                     |
+| `SHEEPIT_SSO_SCIM_TOKEN`      | OPTIONAL_DECLARED_OFF                         | At least 32 characters; generate with `openssl rand -hex 32`. Entra's provisioning service presents it as a bearer token at `<your dashboard origin>/api/scim/v2` (Tenant URL), and SSO must be armed. Absent ⇒ SCIM is off and those routes answer 404. Once set, your directory owns SSO people: Revoke and Restore in Admin → People refuse for them (answer 409 DIRECTORY_MANAGED) and `active: false` from Entra suspends the person at once (sessions end, CLI/MCP keys pause, membership kept) until Entra sets it back to true. A boot with a token shorter than 32 characters refuses to start, naming this variable.                                                                                                                                                                                        | 32 to 512 characters. Same placeholder refusal and warning rule as the other secrets.                                                                                                                                                                             | `openssl rand -hex 32`                  | The Secret Token in the Entra provisioning app.                                                                                      | Set SHEEPIT_SSO_SCIM_TOKEN_NEXT to the new value, restart, paste it into Entra, then move it here, clear _NEXT and restart.                                                                                                            | SCIM is off and every /scim/v2 route answers 404.                    | lib/auth/sso/scim/config.ts; compared in constant time (plugins/scim-auth.ts). Never stored.                                                                             |
+| `SHEEPIT_SSO_SCIM_TOKEN_NEXT` | OPTIONAL_DECLARED_OFF                         | At least 32 characters. Accepted alongside SHEEPIT_SSO_SCIM_TOKEN: set it to the new token, restart, paste the new token into Entra, then move it into SHEEPIT_SSO_SCIM_TOKEN, clear this one and restart. Has no effect without SHEEPIT_SSO_SCIM_TOKEN.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 32 to 512 characters. Same placeholder refusal and warning rule as the other secrets.                                                                                                                                                                             | `openssl rand -hex 32`                  | The Secret Token in the Entra provisioning app, once you have pasted the new value there.                                            | This is the rotation slot: promote it to SHEEPIT_SSO_SCIM_TOKEN, then clear it.                                                                                                                                                        | Nothing: only the current token is accepted.                         | lib/auth/sso/scim/config.ts accepts it alongside SHEEPIT_SSO_SCIM_TOKEN. Never stored.                                                                                   |
+<!-- secrets-table:end -->
+<!-- prettier-ignore-end -->
+
+### Who writes the secrets
+
+The module only reads secrets (ECS resolves the ARNs); a person or pipeline you control creates the
+values. `examples/secrets-operator-policy.json` is a reference IAM policy for that operator:
+`ssm:PutParameter` and tagging on `parameter/sheepit/*` only, with an explicit deny on parameter
+policies (`ssm:Policies` = `"true"`, the flag AWS sets when a request carries a parameter policy), `ssm:PutResourcePolicy` and `ssm:DeleteParameter(s)`. Replace
+`REGION` and `ACCOUNT_ID`, and widen the prefix if yours differs. The example hardcodes the `aws`
+partition (`aws`); change the partition segment of each ARN for GovCloud or China.
+
+Overwrite is a first-class blast radius, not only read: an operator who can `PutParameter` can
+replace `jwt-access-secret`, the assignment-token keyring or `DATABASE_URL`, and the new value takes
+effect at the next task start. Grant write only to people you would trust with those secrets.
+
+The policy grants no read. Add the statement below only if the operator must read values back; with
+the default `aws/ssm` key, `ssm:GetParameter(s)` on `/sheepit/*` decrypts every install secret
+under that prefix.
+
+```json
+{
+  "Sid": "ReadBackSheepitParameters",
+  "Effect": "Allow",
+  "Action": ["ssm:GetParameter", "ssm:GetParameters"],
+  "Resource": "arn:PARTITION:ssm:REGION:ACCOUNT_ID:parameter/sheepit/*"
+}
+```
+
+The policy covers SSM Parameter Store only. The module also accepts Secrets Manager ARNs; a policy
+for an operator who writes those is out of scope here (scope `secretsmanager:CreateSecret` and
+`PutSecretValue` to your prefix, and deny `DeleteSecret` and `PutResourcePolicy`).
+
+No SSM condition key constrains the KMS key `PutParameter` uses, so an operator allowed to write a
+parameter can re-encrypt a customer-managed-key (CMK) parameter under `aws/ssm`, and the install
+will not notice. To detect it, alert on CloudTrail/EventBridge `PutParameter` events whose
+`requestParameters.keyId` is not your install CMK, or list the exceptions with
+`aws ssm describe-parameters --parameter-filters Key=KeyId,Option=Equals,Values=alias/aws/ssm`.
+With a CMK, `PutParameter` also needs `kms:Encrypt` on that key (and the key policy must allow it).
+
+IAM has no condition key for the parameter tier, so the policy cannot force Standard tier; it
+denies the two Advanced-tier features that can be named. A Standard parameter holds 4 KB, which
+covers every secret above. `scripts/check-operator-policy.sh` runs
+`aws iam simulate-custom-policy` against the policy (it needs credentials with
+`iam:SimulateCustomPolicy`, writes nothing) and fails if any of those decisions changes.
+
+#### init-secrets
+
+Set `init_secrets_image` to an image from your own registry that has the AWS CLI v2 and a POSIX
+shell, and the module adds a one-off `<name_prefix>-init-secrets` task (output
+`ops_run_task.init_secrets`) that creates the purely random secrets for you. Without the variable
+nothing is created: no task definition, no role, no policy.
+
+Order: `terraform apply` with `maintenance_stop = true` and `init_secrets_image` set (the services
+stay at desired count 0), run the task, then `terraform apply` with `maintenance_stop = false`.
+
+It generates, inside the container, each of these that you hold as an SSM parameter ARN of the
+form `parameter/<path>/<name>`: `API_KEY_ENCRYPTION_KEY`, `SDK_DIRECTORY_HMAC_KEY`, the assignment-token
+keyring (`{"active":"k1","keys":{"k1":"<64 hex>"}}`), `MFA_ENCRYPTION_KEY`,
+`SHEEPIT_SSO_REFRESH_TOKEN_KEY`, `JWT_ACCESS_SECRET`, `INTERNAL_SERVICE_TOKEN`,
+`MONITORING_SCRAPE_TOKEN` (`lp_mon_` plus 64 hex) and `POSTGRES_APP_PASSWORD`. When both
+`postgres_app_password` and `database_url` are SSM parameters it also writes the app-role
+`database_url`, in the shape `database_url_formats` prints, around that password. Secrets Manager
+secrets, flat parameter names (`parameter/<name>`), the owner connection strings, `redis_url`, SMTP
+and SSO client secrets are not random values this task can know, so they stay yours.
+
+- **Create-only.** Every write is `aws ssm put-parameter` without the overwrite flag. A parameter
+  that already exists is left untouched and the log says `skipped <NAME>`; that is success, so
+  the task is safe to run again and can never replace a Class A key. The password and the URL
+  that embeds it are created together or not at all.
+- **No value in Terraform or the log.** The values are generated in the container and passed to the
+  CLI through a mode-600 file. State, outputs and the task's environment hold only parameter names.
+  Not even the log line names a value.
+- **The pair is checked before anything is written.** `POSTGRES_APP_PASSWORD` and the
+  `DATABASE_URL` that embeds it must exist together or not at all, and create-only writes cannot
+  guarantee that alone. Before any write the task asks `ssm:DescribeParameters` whether each exists
+  (metadata only, never a value). Both exist: both skipped. Neither: the password is written, then the
+  URL. Exactly one: the task refuses, exits `1`, writes nothing, and names the one to delete. If the
+  existence check itself fails the task exits `1` before any write. A write that answers "exists"
+  after the check said absent (a concurrent run) fails the pair; it is never reported as skipped.
+  If the URL write fails after the password was created, delete the `POSTGRES_APP_PASSWORD`
+  parameter and rerun. If it fails because `DATABASE_URL` appeared meanwhile, delete both and rerun:
+  a rerun before that sees both and skips them.
+- **Its own role.** The task role holds `ssm:PutParameter` on exactly those parameters, plus
+  `ssm:DescribeParameters` on `*` (IAM cannot scope it, so it can list the name and metadata of every parameter in the account,
+  including other applications'; it never returns a value; it backs the existence check above) and `kms:Encrypt` on `kms_key_arn` through Parameter Store when you set one. No read, no delete, no
+  tagging. Parameter policies are refused by an explicit Deny (`ssm:PutParameter` when
+  `ssm:Policies` is `true`), as are `ssm:PutResourcePolicy`, `ssm:DeleteParameter` and
+  `ssm:DeleteParameters`: the same two Denies as `examples/secrets-operator-policy.json`. The
+  services' execution role gets no write permission. IAM cannot express "create-only", so anyone who
+  may `ecs:RunTask` this definition and `iam:PassRole` its role can also start it with another
+  command: grant those two rights as you would grant write to the secrets themselves.
+- **Not an `ops-*` task.** The family is `<prefix>-init-secrets`, deliberately outside the
+  `<prefix>-ops-*` grant under "One-off operator tasks", and it logs under its own stream prefix
+  (`init-secrets/init-secrets/<task>`, not `ops/`). Its `command` can be overridden per run, so the
+  grant is its own: `ecs:RunTask` on `task-definition/<prefix>-init-secrets:*` plus `iam:PassRole`
+  on its role (the task role, name `<prefix>-init-secrets` under your `iam_role_path`). Give it
+  to the identity that installs, for the install only, and revoke it afterwards. Never widen the
+  `ops-*` grant to cover it: that would let every ops operator run arbitrary shell as the one role
+  in this module that can write the secrets.
+- **The image.** With a private ECR registry in the install's account the execution role may pull
+  it (also when `image_registry` is somewhere else); any other registry needs no IAM from this
+  module. The task ENI calls the SSM API itself, so the subnets in `network_configuration` need a
+  route to it (NAT) or an `ssm` VPC endpoint, plus egress on 443 in the security groups.
+- **What it could not generate.** A secret held as a Secrets Manager ARN or a flat SSM name
+  (`parameter/<name>`) is not touched. The log says `not generated (not a hierarchical SSM
+parameter): <names>` before the summary, and the same names are in
+  `ops_run_task.init_secrets.not_generated`.
+
+```sh
+INIT=$(printf '%s' "$OPS" | jq -c .init_secrets)
+TASK=$(aws ecs run-task \
+  --cluster "$CLUSTER" \
+  --task-definition "$(printf '%s' "$INIT" | jq -r .task_definition_arn)" \
+  --capacity-provider-strategy capacityProvider="$CAPACITY_PROVIDER",weight=1 \
+  --network-configuration "$NETWORK" \
+  --started-by sheepit-init-secrets \
+  --query 'tasks[0].taskArn' --output text)
+aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$TASK"
+aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK" \
+  --query 'tasks[0].containers[0].exitCode' --output text
+aws logs tail "$LOG_GROUP" --log-stream-name-prefix "init-secrets/init-secrets/${TASK##*/}" --since 1h
+```
+
+It worked when `describe-tasks` prints `0` and the log ends with
+`created=<n> skipped=<n> failed=0`. Exit `1` means a write failed (the first line of the AWS
+error is logged and the line names how to recover), or no usable random value could be made;
+exit `2` means a bad input, checked before anything is written: an empty parameter list, a name
+this script does not generate, `DATABASE_URL` listed without `POSTGRES_APP_PASSWORD`, or a
+connection-string template without `<POSTGRES_APP_PASSWORD>`. Exactly one of `DATABASE_URL` and `POSTGRES_APP_PASSWORD` existing is also exit `1`, before any
+write: delete the one that exists and run it again.
+`$OPS` and the other shell variables are set up in "Setting up the shell" under "One-off operator
+tasks".
 
 ## Getting the images into your registry
 
@@ -300,7 +547,7 @@ Do **not** create the file first: the mode creates it (or adds to one that holds
 variables) and writes `image_version`, all four `image_digests` and `maintenance_stop = false`. When the
 release is not zero-downtime eligible it also writes `maintenance_ack_version` set to the same version,
 which the plan requires to equal `image_version`. That acknowledgement suppresses the migrate image's
-refusal of an ineligible release on an existing database (exit 5; see Upgrading), so the first apply
+refusal on an existing database (exit 5; see Upgrading for when it is asked), so the first apply
 migrates **without** a guard against old code still writing. The mode refuses a file that already holds a
 release (`image_version`, `image_digests`, `maintenance_ack_version`, or `maintenance_stop = true`): from
 then on use `single`, or `step-one` then `step-two`. That guard sees only the one `--file`: an
@@ -380,16 +627,32 @@ rolls back on its own.
    set `maintenance_stop = false`. The new tasks migrate with no old version running, then serve.
 
 `maintenance_ack_version` reaches the migrate container as `SHEEPIT_MAINTENANCE_ACK`. It must equal
-`image_version` (the plan refuses a stale one). Keep it set for as long as `image_version` stays on that
-release: every task launch re-runs migrate (a no-op once applied), and a launch without the
-acknowledgement fails and cannot replace tasks. Clear it when you move to the next release. It is
-your attestation that the install was stopped; nothing checks that.
+`image_version` (the plan refuses a stale one). It is your attestation that the install was stopped;
+nothing checks that. Clear it when you move to the next release.
 
-The migrate image refuses an ineligible release that arrives without the acknowledgement: on an
-existing database the task fails (exit 5) before any migration runs, and the circuit breaker rolls
-the deployment back. A fresh database needs no acknowledgement. The refusal needs a migrate image
-that carries the plan (releases after 0.6.0); an older image does not enforce it, so follow the
-two-step flow regardless.
+The migrate image decides from the database, not from the release's own flag. On ECS, before it
+applies anything to an existing database, it works out the installed release from the completed
+stage ledger and the stages still pending up to `image_version`. The acknowledgement is required when
+a pending stage is not additive (0.8 -> 0.9 is one: stage 75, `alert-incidents-one-active-per-rule`),
+when the move spans more than one minor (0.8 -> 0.10, even if every stage is additive: tasks of the
+two releases must never run side by side), or when a release on the way is not zero-downtime. It is
+not asked once nothing is pending (except when the target release itself is not zero-downtime), so a
+task relaunched after the upgrade (scale-out, a replaced instance) migrates nothing and needs none. The task fails before any migration runs, and the circuit
+breaker rolls the deployment back, with:
+
+- exit 4: the gate cannot decide (unreadable plan, a stage with no compatibility declaration, a
+  ledger it cannot place, a plan that names another release than the image). Nothing was migrated.
+- exit 5: the acknowledgement is needed. For a release the plan calls zero-downtime, the reference
+  pipeline's `bump-tfvars.sh` modes `step-one` and `step-two` take `--needs-ack`.
+- exit 6: the install is older than the last four minors of `image_version`, or older than 0.6.0.
+  The message names the release to step through.
+
+A database provably one release AHEAD of the image (an ECS rollback after an upgrade) is not migrated
+and the task starts: rollback is one hop. "Provably" means a newer release this image knows, or the API's
+recorded version being exactly the next minor; anything else (a database behind the image, a stranded
+stage, an unreadable record) exits 4 and names the restore. A fresh database needs no acknowledgement.
+The rollback checks the stage ledger only: a contract stage of the newer release is not detected, so the
+release notes' rollback method governs.
 
 ## Automating upgrades
 
@@ -417,11 +680,8 @@ What each release publishes, and what the pipeline trusts:
 1. Copy `scripts/verify-release.sh`, `scripts/copy-images.sh`, `scripts/bump-tfvars.sh` and
    `scripts/snapshot-rds.sh` from this
    repository, at the tag you pin, into `ci/sheepit/` in your infrastructure repository, and review
-   them. **Use `verify-release.sh` from release 0.7.0 or later**, and re-copy it whenever a release
-   notes entry says so: the signed registry-digests companion gains fields over time, and a copy
-   from before 0.7.0 rejects any companion that carries a key it does not know (the daily discover
-   stage fails with "the registry digests payload is not valid"). From 0.7.0 on, the script ignores
-   fields it does not know, so a later release no longer forces a re-copy. They need `sh`, `jq`, `curl`, `git`, OpenSSL 3 (for Ed25519), `crane`, and the `aws` CLI (snapshots only).
+   them. **Use `verify-release.sh` from 0.11.0 or later** (it knows `--seal`), and re-copy it when a
+   release note says so. They need `sh`, `jq`, `curl`, `git`, OpenSSL 3 (for Ed25519), `crane`, and the `aws` CLI (snapshots only).
 2. Create `ci/sheepit/release-keys.txt` with the published release keys, one `<kid> <key>` per line:
 
    ```text
@@ -432,6 +692,16 @@ What each release publishes, and what the pipeline trusts:
    `rm_2026a` signs releases; `rm_2026b` is a cold standby that signs only if `rm_2026a` is lost.
    These are the same public keys the images trust. When Sheepit rotates a key, a release note says
    so and you add the new line; never replace a line from a download.
+
+   A line may carry a third column, the word `restricted` (`<kid> <key> restricted`): a manifest
+   signed under that kid is refused when its `major` flag (the "operator action needed" marker, not
+   a semver major) is set or its `operatorActions` is not empty; nothing else is narrowed (image
+   ids, asset hashes, `schemaChange`). No published key is restricted today: add such a line only
+   when a release note says so. Any other third column, a trailing `\r` or an inline `#` comment
+   refuses ("malformed line for kid"); a kid listed twice is restricted if any line says so.
+   **Re-copy `verify-release.sh` and `push-release-tar.sh` from the release that announces the
+   restricted kid BEFORE you add a 3-column line:** an older copy refuses it ("signed under kid ...,
+   which is not in <keys file>") and installs nothing.
 
 3. Keep each environment's release variables in one JSON file for an install that already runs a release, which you create as `{"image_version": "<the release it runs now>"}` (the module's first install does not: `bump-tfvars.sh --mode first-install` creates its file, and refuses one that already holds a release, see [First install](#first-install-on-ecs-including-a-moved-compose-install)), for example
    `envs/staging/sheepit.auto.tfvars.json` and `envs/prod/sheepit.auto.tfvars.json`. Terraform loads
@@ -476,11 +746,14 @@ sheepit_discover:
   script:
     - curl -fsS --proto '=https' --tlsv1.2 --max-time 60 --max-filesize 1048576 -o stable.jws "$SHEEPIT_RELEASE_URL/stable.jws"
     - curl -fsS --proto '=https' --tlsv1.2 --max-time 60 --max-filesize 1048576 -o stable.registry.jws "$SHEEPIT_RELEASE_URL/stable.registry.jws"
+    - code=$(curl -sS --proto '=https' --tlsv1.2 --max-time 60 --max-filesize 1048576 -o stable.seal -w '%{http_code}' "$SHEEPIT_RELEASE_URL/stable.seal")
+    - '[ "$code" = 200 ] || { rm -f stable.seal; [ "$code" = 404 ] || exit 1; }' # 404: none
+    - seal=; [ ! -f stable.seal ] || seal="--seal stable.seal"
     - rc=0
-    - sh ci/sheepit/verify-release.sh --manifest stable.jws --companion stable.registry.jws --keys ci/sheepit/release-keys.txt --out release.env --installed-file "$SHEEPIT_STAGING_FILE" || rc=$?
+    - sh ci/sheepit/verify-release.sh --manifest stable.jws --companion stable.registry.jws --keys ci/sheepit/release-keys.txt --out release.env --installed-file "$SHEEPIT_STAGING_FILE" $seal || rc=$?
     - '[ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || exit "$rc"' # 3 = nothing newer: end green
   artifacts:
-    paths: [stable.jws, stable.registry.jws]
+    paths: [stable.jws, stable.registry.jws, stable.seal]
 
 sheepit_copy_images:
   extends: .sheepit
@@ -493,7 +766,7 @@ sheepit_copy_images:
     - sh ci/sheepit/ecr-login.sh
     - sh ci/sheepit/copy-images.sh --env release.env --from "$SHEEPIT_SOURCE_REGISTRY" --to "$SHEEPIT_TARGET_REGISTRY"
   artifacts:
-    paths: [stable.jws, stable.registry.jws]
+    paths: [stable.jws, stable.registry.jws, stable.seal]
 
 # A release that is not zero-downtime takes an RDS snapshot before it is applied; for a
 # zero-downtime release this job does nothing. The proposal jobs below need it, so a merge request
@@ -506,8 +779,9 @@ sheepit_copy_images:
     SHEEPIT_ENV_FILE: ""
     SHEEPIT_RDS_ID: ""
   script:
+    - seal=; [ ! -f stable.seal ] || seal="--seal stable.seal"
     - rc=0
-    - sh ci/sheepit/verify-release.sh --manifest stable.jws --companion stable.registry.jws --keys ci/sheepit/release-keys.txt --out release.env --installed-file "$SHEEPIT_ENV_FILE" || rc=$?
+    - sh ci/sheepit/verify-release.sh --manifest stable.jws --companion stable.registry.jws --keys ci/sheepit/release-keys.txt --out release.env --installed-file "$SHEEPIT_ENV_FILE" $seal || rc=$?
     - '[ "$rc" -ne 3 ] || { echo "nothing to snapshot for"; exit 0; }'
     - '[ "$rc" -eq 0 ] || exit "$rc"'
     - sh ci/sheepit/snapshot-rds.sh --env release.env --identifier "$SHEEPIT_RDS_ID" --kind "$SHEEPIT_RDS_KIND" --out snapshot.env
@@ -542,8 +816,9 @@ sheepit_snapshot_prod:
     SHEEPIT_MODE: auto # auto | step-two
   script:
     - rm -f snapshot.env # never republish an artifact inherited through needs
+    - seal=; [ ! -f stable.seal ] || seal="--seal stable.seal"
     - rc=0
-    - sh ci/sheepit/verify-release.sh --manifest stable.jws --companion stable.registry.jws --keys ci/sheepit/release-keys.txt --out release.env --installed-file "$SHEEPIT_ENV_FILE" || rc=$?
+    - sh ci/sheepit/verify-release.sh --manifest stable.jws --companion stable.registry.jws --keys ci/sheepit/release-keys.txt --out release.env --installed-file "$SHEEPIT_ENV_FILE" $seal || rc=$?
     - '[ "$rc" -ne 3 ] || { echo "$SHEEPIT_ENV_NAME is not behind this release"; exit 0; }'
     - '[ "$rc" -eq 0 ] || exit "$rc"'
     - version=$(sed -n 's/^SHEEPIT_VERSION=//p' release.env | head -n 1)
@@ -654,7 +929,8 @@ What it does, in order:
 
 1. `sheepit_discover` fetches both files, verifies them against your pinned keys, and refuses unless
    the release is newer than the `image_version` in your staging file and lists it as a supported
-   source. It ends green with nothing to do when there is no newer release.
+   source (or, with the signed `stable.seal` of 0.11.0+, crosses no required stop). It ends green
+   with nothing to do when there is no newer release.
 2. `sheepit_copy_images` verifies the signed files again (a file carried between jobs is never
    trusted, only the signature is) and copies the four images by digest into your registry,
    checking each one. A release that does not pin all four images by digest is refused: a missing
@@ -676,13 +952,16 @@ What it does, in order:
 5. A release that is **not** zero-downtime is two merge requests per environment. The first only sets
    `maintenance_stop = true`. After you merge and apply it and confirm no task is left (see
    Upgrading), start `sheepit_step_two_<env>`: it sets `image_version`, `image_digests`,
-   `maintenance_ack_version` to the new version, and `maintenance_stop = false`. The bump refuses
+   `maintenance_ack_version` to the new version, and `maintenance_stop = false` (for a release whose plan
+   says zero-downtime but whose upgrade the migrate gate still wants acknowledged, such as 0.8 -> 0.9
+   or a multi-minor skip, pass `--needs-ack` to both steps). The bump refuses
    step two unless the file already has `maintenance_stop = true` (step one merged), but that is the
    file, not the running tasks: confirm no task is left before you start it. The step-two job also
    takes its own snapshot at that moment (after the stop), so the restore point holds every write;
    the one from the start of the pipeline only gates the proposals. The migrate step also
-   refuses an ineligible release that arrives without `maintenance_ack_version`, which stops an
-   unattended single-step bump, not a deliberate step two.
+   refuses an upgrade that needs the acknowledgement (pending contract stage, multi-minor skip,
+   non-zero-downtime release on the way) when it arrives without `maintenance_ack_version`, which
+   stops an unattended single-step bump, not a deliberate step two.
 6. Step two cannot run in the same pipeline that proposed step one: that pipeline checked out the
    file as it was before you merged, and the bump refuses it. Start step two from the next scheduled
    pipeline (or a new pipeline on the default branch) after step one is merged and applied.
@@ -712,7 +991,9 @@ the whole rollback. After a two-step release, **do not simply revert the step-tw
 its base state is the stopped install (`maintenance_stop = true`), so a plain revert scales both
 services to zero. Instead edit the file by hand: previous `image_version` and `image_digests`,
 `maintenance_stop = false`, and remove `maintenance_ack_version` (or set it to the previous
-release's value).
+release's value). **Do not rotate `POSTGRES_APP_PASSWORD` during a rollback**: the
+rollback task applies nothing, so it does not re-run the application-role setup that would carry a
+new password into the database.
 
 **Restore from the snapshot only for a migration that cannot be reversed forward.** The snapshot is
 the one the step-two job took after the stop (or, failing that, `sheepit_snapshot_<env>`'s) (`sheepit-pre-<db identifier>-<version>-<timestamp>`; its name is in the job
@@ -773,7 +1054,9 @@ readable by the old version). Take one yourself first if you want a restore poin
   sets it on `migrate`, `api` and `web`.
 - **First install.** The first tasks build the schema from nothing. `migrate_timeout_seconds` and
   `health_check_grace_period_seconds` (at least `migrate_timeout_seconds + api_boot_timeout_seconds + 120`)
-  are sized for that and for slow upgrades; raise them together for a large database.
+  are sized for that and for slow upgrades; for a large database raise `migrate_timeout_seconds`
+  and the grace period together. `api_boot_timeout_seconds` cannot go above 400: the api health
+  check kills a container that is not serving ~400 s after it starts.
 - **Logs** go to one log group: `edge/<container>/<task>`, `worker/<container>/<task>` and, for
   the one-off tasks, `ops/<container>/<task>`.
 - **No backup sidecar.** Use your platform's database backups.
@@ -785,7 +1068,8 @@ readable by the old version). Take one yourself first if you want a restore poin
 
 Some operator commands run once against the database: granting the first install administrator,
 and the crash-regroup dry run. On Compose they are `docker compose run --rm migrate ...` and
-`docker compose exec api ...`. On ECS the module registers two task definitions for them. No
+`docker compose exec api ...`. On ECS the module registers two task definitions for them (a third, `<prefix>-init-secrets`, is
+a different kind of task: see below). No
 service runs them; you start one with `aws ecs run-task`, it does its job and stops.
 
 | Task definition        | Image             | Container | Default command (no override)                        |
@@ -793,17 +1077,22 @@ service runs them; you start one with `aws ecs run-task`, it does its job and st
 | `<prefix>-ops-migrate` | `sheepit-migrate` | `migrate` | `install-admin --help`                               |
 | `<prefix>-ops-api`     | `sheepit-api`     | `script`  | `node apps/api/dist/scripts/crash-regroup.js --help` |
 
-Each also runs `postgres-ca` first, which writes `db_ca_bundle_pem` for `sslmode=verify-full`, the
+The optional `<prefix>-init-secrets` task ([init-secrets](#init-secrets), set `init_secrets_image`)
+is the one ops-style task that does have a task role, and that role can write the SSM parameters it
+may create. Its default command writes (create-only), it is not covered by the `<prefix>-ops-*`
+grant, and its own grant is install-time only.
+
+Each of the two also runs `postgres-ca` first, which writes `db_ca_bundle_pem` for `sslmode=verify-full`, the
 same init container as the services. Neither has an `api`, `web` or `proxy` container, a port
 mapping, a load balancer or a health check. Started without an override, each prints its usage and
-exits, so a mistaken run changes nothing.
+exits, so a mistaken run of these two changes nothing.
 
 Do not use the `edge` or `worker` task definition for this. Their essential container is the API
 server: a one-off run of the worker definition without a command override starts a second
 scheduler process beside the worker service.
 
 **Least privilege.** Both use the module's execution role, which already reads every secret they
-hold. Neither has a task role, so no AWS credentials reach the containers
+hold. Neither of these two has a task role, so no AWS credentials reach the containers
 (`cluster_blocks_task_imds` keeps the instance role out). `ops-migrate` gets exactly what the
 services' `migrate` container gets: the owner connection string, `POSTGRES_APP_PASSWORD`,
 `SHEEPIT_DISTRIBUTION=byoc`, `SHEEPIT_RUNTIME=ecs`, and the extra CA and maintenance
@@ -1098,72 +1387,72 @@ cannot be undone: read its dry run first. The command is in the release bundle's
 
 ## Inputs
 
-| Name                                | Required | Default   | Description                                                                |
-| ----------------------------------- | -------- | --------- | -------------------------------------------------------------------------- |
-| `tags`                              | yes      |           | Tags on every resource, propagated to tasks.                               |
-| `ecs_cluster`                       | yes      |           | Cluster ARN or name.                                                       |
-| `capacity_provider_name`            | yes      |           | The cluster's EC2 capacity provider.                                       |
-| `vpc_id`                            | yes      |           | VPC of the subnets and the load balancer.                                  |
-| `subnet_ids`                        | yes      |           | Private subnets for the tasks, in two or more AZs.                         |
-| `security_group_ids`                | yes      |           | Task security groups.                                                      |
-| `trusted_proxies`                   | yes      |           | The load balancer's subnet CIDRs.                                          |
-| `dashboard_listener_arn`            | yes      |           | Listener for the dashboard hostname.                                       |
-| `dashboard_listener_rule`           | yes      |           | `{ priority, host_headers, path_patterns, http_headers }`.                 |
-| `sdk_listener_arn`                  | no       | `null`    | Listener for the SDK hostname.                                             |
-| `sdk_listener_rule`                 | no       | `null`    | Required with `sdk_listener_arn`.                                          |
-| `db_host`                           | yes      |           | Postgres hostname (for `database_url_formats`).                            |
-| `db_port`                           | no       | `5432`    |                                                                            |
-| `db_name`                           | no       | `sheepit` |                                                                            |
-| `db_ca_bundle_pem`                  | yes      |           | CA bundle for `sslmode=verify-full`.                                       |
-| `secret_arns`                       | yes      |           | See [Secrets](#secrets).                                                   |
-| `optional_secret_arns`              | no       | `{}`      | Optional secrets by variable name.                                         |
-| `api_environment`                   | no       | `{}`      | Optional documented settings.                                              |
-| `extra_ca_bundle_pem`               | no       | `null`    | Extra roots the API trusts for outbound HTTPS; sets `NODE_EXTRA_CA_CERTS`. |
-| `kms_key_arn`                       | no       | `null`    | Key the execution role may decrypt with.                                   |
-| `execution_role_arn`                | no       | `null`    | Bring your own; it needs `execution_role_policy_json`.                     |
-| `task_role_arn`                     | no       | `null`    | Bring your own; with a symbol bucket it needs `task_role_policy_json`.     |
-| `permissions_boundary_arn`          | no       | `null`    | Boundary on created roles.                                                 |
-| `role_name_prefix`                  | no       | `""`      | Prefix for created role names.                                             |
-| `iam_role_path`                     | no       | `/`       | Path for created roles.                                                    |
-| `log_group_name`                    | no       | `null`    | Existing log group; otherwise `/sheepit/<prefix>` is created.              |
-| `log_retention_days`                | no       | `30`      | For a created log group.                                                   |
-| `image_registry`                    | yes      |           | Registry host and path prefix of your mirror.                              |
-| `image_version`                     | yes      |           | Release to run.                                                            |
-| `image_digests`                     | no       | `{}`      | All four of `proxy`, `web`, `api`, `migrate` → `sha256:…`, or none.        |
-| `symbol_storage_bucket_arn`         | no       | `null`    | S3 bucket for crash symbol files; null leaves symbol upload off.           |
-| `symbol_storage_key_prefix`         | no       | see file  | `sheepit/` by default; the policy and the API share it.                    |
-| `symbol_storage_region`             | no       | `null`    | The bucket's region; null means the install's.                             |
-| `symbol_storage_kms_key_arn`        | no       | `null`    | KMS key for an SSE-KMS bucket; needs the bucket.                           |
-| `cpu_architecture`                  | no       | `X86_64`  | `X86_64` or `ARM64`.                                                       |
-| `public_url`                        | yes      |           | `https://` dashboard origin.                                               |
-| `name_prefix`                       | no       | `sheepit` | Prefix for every name.                                                     |
-| `edge_desired_count`                | no       | `2`       | Edge tasks, at least 1.                                                    |
-| `edge_deployment_maximum_percent`   | no       | `200`     | 101–200; must leave room for one new task (ECS rounds down).               |
-| `maintenance_stop`                  | no       | `false`   | Scale both services to 0 (step 1 of an ineligible release).                |
-| `maintenance_ack_version`           | no       | `null`    | Step 2 of an ineligible release; must equal `image_version`.               |
-| `container_sizes`                   | no       | see file  | `cpu` and `memory` per container.                                          |
-| `shutdown_drain_delay_ms`           | no       | `6000`    | 0–10000.                                                                   |
-| `deregistration_delay_seconds`      | no       | `30`      | At least the drain delay plus 5 s.                                         |
-| `api_stop_timeout_seconds`          | no       | `35`      | 35–120.                                                                    |
-| `migrate_timeout_seconds`           | no       | `600`     | How long `api` waits for `migrate`.                                        |
-| `api_boot_timeout_seconds`          | no       | `300`     | API boot after migration; with the row above, how long `proxy` waits.      |
-| `health_check_grace_period_seconds` | no       | `1020`    | At least `migrate_timeout_seconds` + `api_boot_timeout_seconds` + 120.     |
-| `cluster_instance_count`            | yes      |           | Instances available; at least the rollout's edge task count (4).           |
-| `cluster_blocks_task_imds`          | yes      |           | Must be `true`: every agent runs with `ECS_AWSVPC_BLOCK_IMDS=true`.        |
+| Name                                | Required | Default   | Description                                                                    |
+| ----------------------------------- | -------- | --------- | ------------------------------------------------------------------------------ |
+| `tags`                              | yes      |           | Tags on every resource, propagated to tasks.                                   |
+| `ecs_cluster`                       | yes      |           | Cluster ARN or name.                                                           |
+| `capacity_provider_name`            | yes      |           | The cluster's EC2 capacity provider.                                           |
+| `vpc_id`                            | yes      |           | VPC of the subnets and the load balancer.                                      |
+| `subnet_ids`                        | yes      |           | Private subnets for the tasks, in two or more AZs.                             |
+| `security_group_ids`                | yes      |           | Task security groups.                                                          |
+| `trusted_proxies`                   | yes      |           | The load balancer's subnet CIDRs.                                              |
+| `dashboard_listener_arn`            | yes      |           | Listener for the dashboard hostname.                                           |
+| `dashboard_listener_rule`           | yes      |           | `{ priority, host_headers, path_patterns, http_headers }`.                     |
+| `sdk_listener_arn`                  | no       | `null`    | Listener for the SDK hostname.                                                 |
+| `sdk_listener_rule`                 | no       | `null`    | Required with `sdk_listener_arn`.                                              |
+| `db_host`                           | yes      |           | Postgres hostname (for `database_url_formats`).                                |
+| `db_port`                           | no       | `5432`    |                                                                                |
+| `db_name`                           | no       | `sheepit` |                                                                                |
+| `db_ca_bundle_pem`                  | yes      |           | CA bundle for `sslmode=verify-full`.                                           |
+| `secret_arns`                       | yes      |           | See [Secrets](#secrets).                                                       |
+| `optional_secret_arns`              | no       | `{}`      | Optional secrets by variable name.                                             |
+| `api_environment`                   | no       | `{}`      | Optional documented settings.                                                  |
+| `extra_ca_bundle_pem`               | no       | `null`    | Extra roots the API trusts for outbound HTTPS; sets `NODE_EXTRA_CA_CERTS`.     |
+| `kms_key_arn`                       | no       | `null`    | Key the execution role may decrypt with.                                       |
+| `execution_role_arn`                | no       | `null`    | Bring your own; it needs `execution_role_policy_json`.                         |
+| `task_role_arn`                     | no       | `null`    | Bring your own; with a symbol bucket it needs `task_role_policy_json`.         |
+| `permissions_boundary_arn`          | no       | `null`    | Boundary on created roles.                                                     |
+| `role_name_prefix`                  | no       | `""`      | Prefix for created role names.                                                 |
+| `iam_role_path`                     | no       | `/`       | Path for created roles.                                                        |
+| `log_group_name`                    | no       | `null`    | Existing log group; otherwise `/sheepit/<prefix>` is created.                  |
+| `log_retention_days`                | no       | `30`      | For a created log group.                                                       |
+| `image_registry`                    | yes      |           | Registry host and path prefix of your mirror.                                  |
+| `image_version`                     | yes      |           | Release to run.                                                                |
+| `image_digests`                     | no       | `{}`      | All four of `proxy`, `web`, `api`, `migrate` → `sha256:…`, or none.            |
+| `symbol_storage_bucket_arn`         | no       | `null`    | S3 bucket for crash symbol files; null leaves symbol upload off.               |
+| `symbol_storage_key_prefix`         | no       | see file  | `sheepit/` by default; the policy and the API share it.                        |
+| `symbol_storage_region`             | no       | `null`    | The bucket's region; null means the install's.                                 |
+| `symbol_storage_kms_key_arn`        | no       | `null`    | KMS key for an SSE-KMS bucket; needs the bucket.                               |
+| `cpu_architecture`                  | no       | `X86_64`  | `X86_64` or `ARM64`.                                                           |
+| `public_url`                        | yes      |           | `https://` dashboard origin.                                                   |
+| `name_prefix`                       | no       | `sheepit` | Prefix for every name.                                                         |
+| `edge_desired_count`                | no       | `2`       | Edge tasks, at least 1.                                                        |
+| `edge_deployment_maximum_percent`   | no       | `200`     | 101–200; must leave room for one new task (ECS rounds down).                   |
+| `maintenance_stop`                  | no       | `false`   | Scale both services to 0 (step 1 of an ineligible release).                    |
+| `maintenance_ack_version`           | no       | `null`    | Step 2 when the migrate gate asks (see Upgrading); must equal `image_version`. |
+| `container_sizes`                   | no       | see file  | `cpu` and `memory` per container.                                              |
+| `shutdown_drain_delay_ms`           | no       | `6000`    | 0–10000.                                                                       |
+| `deregistration_delay_seconds`      | no       | `30`      | At least the drain delay plus 5 s.                                             |
+| `api_stop_timeout_seconds`          | no       | `35`      | 35–120.                                                                        |
+| `migrate_timeout_seconds`           | no       | `600`     | How long `api` waits for `migrate`.                                            |
+| `api_boot_timeout_seconds`          | no       | `400`     | API boot after migration; with the row above, how long `proxy` waits.          |
+| `health_check_grace_period_seconds` | no       | `1120`    | At least `migrate_timeout_seconds` + `api_boot_timeout_seconds` + 120.         |
+| `cluster_instance_count`            | yes      |           | Instances available; at least the rollout's edge task count (4).               |
+| `cluster_blocks_task_imds`          | yes      |           | Must be `true`: every agent runs with `ECS_AWSVPC_BLOCK_IMDS=true`.            |
 
 ## Outputs
 
-| Name                                                     | Description                                           |
-| -------------------------------------------------------- | ----------------------------------------------------- |
-| `edge_service_name`, `worker_service_name`               | The two services.                                     |
-| `edge_task_definition_arn`, `worker_task_definition_arn` | The revisions this apply registered.                  |
-| `dashboard_target_group_arn`, `sdk_target_group_arn`     | The target groups (SDK is null without a listener).   |
-| `log_group_name`                                         | Where every container logs.                           |
-| `execution_role_arn`, `task_role_arn`                    | The roles in use.                                     |
-| `execution_role_policy_json`                             | What a supplied execution role must grant.            |
-| `task_role_policy_json`                                  | What a supplied task role must grant (null: nothing). |
-| `database_url_formats`                                   | The exact shape of the two connection-string secrets. |
-| `ops_task_definition_arn`, `ops_api_task_definition_arn` | The one-off task definitions this apply registered.   |
-| `ops_run_task`                                           | What `aws ecs run-task` needs for them.               |
+| Name                                                     | Description                                                                                                |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `edge_service_name`, `worker_service_name`               | The two services.                                                                                          |
+| `edge_task_definition_arn`, `worker_task_definition_arn` | The revisions this apply registered.                                                                       |
+| `dashboard_target_group_arn`, `sdk_target_group_arn`     | The target groups (SDK is null without a listener).                                                        |
+| `log_group_name`                                         | Where every container logs.                                                                                |
+| `execution_role_arn`, `task_role_arn`                    | The roles in use.                                                                                          |
+| `execution_role_policy_json`                             | What a supplied execution role must grant.                                                                 |
+| `task_role_policy_json`                                  | What a supplied task role must grant (null: nothing).                                                      |
+| `database_url_formats`                                   | The exact shape of the two connection-string secrets.                                                      |
+| `ops_task_definition_arn`, `ops_api_task_definition_arn` | The one-off task definitions this apply registered.                                                        |
+| `ops_run_task`                                           | What `aws ecs run-task` needs for them. It gains `init_secrets` (null unless `init_secrets_image` is set). |
 
 A complete caller is in [`examples/complete`](examples/complete/main.tf).

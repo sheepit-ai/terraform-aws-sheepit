@@ -251,6 +251,9 @@ variable "secret_arns" {
     api_key_encryption_key  = string
     internal_service_token  = string
     monitoring_scrape_token = string
+    # The assignment-token keyring (required from 0.7.0). Recommended here; the same secret is
+    # still accepted as optional_secret_arns["SHEEPIT_ASSIGNMENT_TOKEN_KEYRING"]. Set one, not both.
+    assignment_token_keyring = optional(string)
   })
 
   validation {
@@ -262,7 +265,7 @@ variable "secret_arns" {
 }
 
 variable "optional_secret_arns" {
-  description = "Optional secrets, keyed by the environment variable they fill on the api and worker containers. Same ARN rules as secret_arns."
+  description = "Optional secrets, keyed by the environment variable they fill on the api and worker containers (the two SCIM tokens, SHEEPIT_SSO_SCIM_TOKEN and SHEEPIT_SSO_SCIM_TOKEN_NEXT, fill the api container only: SCIM is off while they are unset). Same ARN rules as secret_arns."
   type        = map(string)
   default     = {}
 
@@ -271,9 +274,10 @@ variable "optional_secret_arns" {
       for k in keys(var.optional_secret_arns) : contains([
         "SMTP_USER", "SMTP_PASS", "SHEEPIT_SSO_CLIENT_SECRET", "SHEEPIT_SSO_REFRESH_TOKEN_KEY",
         "MFA_ENCRYPTION_KEY", "SHEEPIT_ASSIGNMENT_TOKEN_KEYRING", "SHEEPIT_ALERT_WEBHOOK_URL", "SHEEPIT_LICENCE",
+        "SHEEPIT_SSO_SCIM_TOKEN", "SHEEPIT_SSO_SCIM_TOKEN_NEXT",
       ], k)
     ])
-    error_message = "optional_secret_arns keys must be one of SMTP_USER, SMTP_PASS, SHEEPIT_SSO_CLIENT_SECRET, SHEEPIT_SSO_REFRESH_TOKEN_KEY, MFA_ENCRYPTION_KEY, SHEEPIT_ASSIGNMENT_TOKEN_KEYRING, SHEEPIT_ALERT_WEBHOOK_URL, SHEEPIT_LICENCE."
+    error_message = "optional_secret_arns keys must be one of SMTP_USER, SMTP_PASS, SHEEPIT_SSO_CLIENT_SECRET, SHEEPIT_SSO_REFRESH_TOKEN_KEY, MFA_ENCRYPTION_KEY, SHEEPIT_ASSIGNMENT_TOKEN_KEYRING, SHEEPIT_ALERT_WEBHOOK_URL, SHEEPIT_LICENCE, SHEEPIT_SSO_SCIM_TOKEN, SHEEPIT_SSO_SCIM_TOKEN_NEXT."
   }
 
   validation {
@@ -300,10 +304,12 @@ variable "api_environment" {
         "SHEEPIT_INSTALL_ORGANIZATION_ID", "SHEEPIT_SDK_PUBLIC_URL", "SHEEPIT_SDK_DIAGNOSTICS",
         "SHEEPIT_RETENTION_DAYS", "SHEEPIT_RETENTION_DAYS_EVENTS_RAW", "SHEEPIT_RETENTION_DAYS_CRASH_REPORTS",
         "SHEEPIT_RETENTION_DAYS_PERFORMANCE_METRICS", "SHEEPIT_RETENTION_DAYS_END_USER_SESSIONS",
-        "SHEEPIT_RETENTION_DAYS_RELEASE_HEALTH", "SHEEPIT_ALERT_SINKS", "SHEEPIT_INGEST_LAG_THRESHOLD",
+        "SHEEPIT_RETENTION_DAYS_RELEASE_HEALTH", "SHEEPIT_RETENTION_DAYS_SLO_SAMPLES", "SHEEPIT_ALERT_SINKS", "SHEEPIT_INGEST_LAG_THRESHOLD",
         "SHEEPIT_SERVER_ERROR_THRESHOLD", "SHEEPIT_SERVER_ERROR_WINDOW_MINUTES",
         "SHEEPIT_UPDATE_CHECK", "SHEEPIT_UPDATE_MANIFEST_URL", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
         "SHEEPIT_STORAGE_PRESIGN", "SHEEPIT_CRASH_REGROUP_ENABLED",
+        "SHEEPIT_IP_RATE_LIMIT_ANON_PER_MIN", "SHEEPIT_IP_RATE_LIMIT_AUTHED_PER_MIN",
+        "INGEST_SERVER_ASSIGNMENT_STAMPING", "BOOT_SCHEMA_LOCK_WAIT_MS",
       ], k)
     ])
     error_message = "api_environment accepts only the documented optional variables (see the module README). Secrets go in optional_secret_arns."
@@ -327,6 +333,24 @@ variable "api_environment" {
   validation {
     condition     = contains(["", "1", "true"], try(var.api_environment["SHEEPIT_CRASH_REGROUP_ENABLED"], ""))
     error_message = "SHEEPIT_CRASH_REGROUP_ENABLED in api_environment must be \"1\" or \"true\", or blank (the api refuses to boot on any other value, \"false\" included). To leave the sweeper off, omit the key."
+  }
+
+  validation {
+    condition = alltrue([
+      for k in ["SHEEPIT_IP_RATE_LIMIT_ANON_PER_MIN", "SHEEPIT_IP_RATE_LIMIT_AUTHED_PER_MIN"] :
+      try(var.api_environment[k], "") == "" || (can(regex("^[0-9]+$", var.api_environment[k])) && try(tonumber(var.api_environment[k]) >= 1 && tonumber(var.api_environment[k]) <= 10000000, false))
+    ])
+    error_message = "SHEEPIT_IP_RATE_LIMIT_ANON_PER_MIN and SHEEPIT_IP_RATE_LIMIT_AUTHED_PER_MIN in api_environment must be whole numbers from 1 to 10000000, or blank. The api silently falls back to its default on any other value."
+  }
+
+  validation {
+    condition     = contains(["", "true", "false", "1", "0"], try(var.api_environment["INGEST_SERVER_ASSIGNMENT_STAMPING"], ""))
+    error_message = "INGEST_SERVER_ASSIGNMENT_STAMPING in api_environment must be true, false, 1 or 0, or blank (the api refuses to boot on any other value). Set it on only once every replica runs a release that accepts server_resolved."
+  }
+
+  validation {
+    condition     = try(var.api_environment["BOOT_SCHEMA_LOCK_WAIT_MS"], "") == "" || (can(regex("^[0-9]+$", var.api_environment["BOOT_SCHEMA_LOCK_WAIT_MS"])) && try(tonumber(var.api_environment["BOOT_SCHEMA_LOCK_WAIT_MS"]) >= 30000 && tonumber(var.api_environment["BOOT_SCHEMA_LOCK_WAIT_MS"]) <= 300000, false))
+    error_message = "BOOT_SCHEMA_LOCK_WAIT_MS in api_environment must be a whole number of milliseconds from 30000 to 300000, or blank. Each lock wait is about 5 s, so below 30000 a short blocker can make a booting task exit and ECS replace it in a loop during an upgrade. The ECS api health check gives a starting task about 400 seconds, so a longer wait would be killed and replaced while it still holds the boot lock."
   }
 }
 
@@ -458,6 +482,17 @@ variable "log_retention_days" {
   }
 }
 
+variable "init_secrets_image" {
+  description = "Image for the one-off init-secrets task: any image with the AWS CLI v2 and a POSIX shell and its tools (sh, od, tr, fold, sort, mktemp, head, wc, cat, rm, printf, and a readable /dev/urandom), pulled from your own registry or mirror. Null (default) creates no init-secrets task, role or policy. With a private ECR registry in the same account the execution role may pull it; any other registry needs no IAM from this module."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.init_secrets_image == null || can(regex("^[a-z0-9][a-z0-9.-]*(:[0-9]+)?(/[a-z0-9._-]+)+(:[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64})$", var.init_secrets_image))
+    error_message = "init_secrets_image must be <registry>/<repository> with a tag or an @sha256 digest, with no scheme."
+  }
+}
+
 # ── Images ────────────────────────────────────────────────────────────────────────────────────
 
 variable "image_registry" {
@@ -553,7 +588,7 @@ variable "maintenance_stop" {
 }
 
 variable "maintenance_ack_version" {
-  description = "Set to image_version in step two of a release that is not zero-downtime eligible, acknowledging the downtime. Passed to the migrate container as SHEEPIT_MAINTENANCE_ACK. Leave null otherwise."
+  description = "Set to image_version in step two when the migrate gate asks for it: a pending stage that is not additive (0.8 -> 0.9, stage 75), a move across more than one minor, or a release on the way that is not zero-downtime. Not asked once nothing is pending, except when the target release itself is not zero-downtime. Passed to the migrate container as SHEEPIT_MAINTENANCE_ACK (exit 5 without it, 4 cannot decide, 6 below the support floor). Leave null otherwise."
   type        = string
   default     = null
 }
@@ -600,20 +635,20 @@ variable "migrate_timeout_seconds" {
 }
 
 variable "api_boot_timeout_seconds" {
-  description = "How long the API may take from the end of migration to answering /health/serving (boot DDL included). The api and web containers' startTimeout, which bounds how long the proxy waits for them, is migrate_timeout_seconds plus this."
+  description = "How long the API may take from the end of migration to answering /health/serving (boot DDL included). The api and web containers' startTimeout, which bounds how long the proxy waits for them, is migrate_timeout_seconds plus this. The api health check kills a container that is not serving ~400 s after it starts (startPeriod 300, the ECS maximum, + 10 x 10 s), so the module refuses a value above 400."
   type        = number
-  default     = 300
+  default     = 400
 
   validation {
-    condition     = var.api_boot_timeout_seconds >= 60 && var.api_boot_timeout_seconds <= 900
-    error_message = "api_boot_timeout_seconds must be between 60 and 900."
+    condition     = var.api_boot_timeout_seconds >= 60 && var.api_boot_timeout_seconds <= 400
+    error_message = "api_boot_timeout_seconds must be between 60 and 400: the api health check kills a container that is not serving ~400 s after it starts (startPeriod 300, the ECS maximum, + 10 x 10 s), so a longer wait cannot help."
   }
 }
 
 variable "health_check_grace_period_seconds" {
   description = "How long ECS ignores load balancer health checks on a new edge task. Must cover migrate_timeout_seconds plus api_boot_timeout_seconds plus 120 s for the proxy to start and the load balancer to see two healthy checks, or ECS stops a task mid-migration."
   type        = number
-  default     = 1020
+  default     = 1120
 
   validation {
     condition     = var.health_check_grace_period_seconds >= 0 && var.health_check_grace_period_seconds <= 7200

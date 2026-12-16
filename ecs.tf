@@ -107,12 +107,16 @@ locals {
     ]
   }
 
+  # A boot may wait up to the API's schema-lock budget (default 300 s) for the lock, plus
+  # ~90 s of boot work: ~390 s before /health/serving turns 200. ECS caps startPeriod at
+  # 300, so the rest comes from retries: 300 + 10 x 10 = 400 s before the task is killed.
+  # The old 120 + 3 x 10 killed a boot that waited out the lock at ~150 s.
   api_health_check = {
     command     = ["CMD-SHELL", "wget --quiet --tries=1 --spider http://127.0.0.1:3001/health/serving || exit 1"]
     interval    = 10
     timeout     = 5
-    retries     = 3
-    startPeriod = 120
+    retries     = 10
+    startPeriod = 300
   }
 
   edge_containers = concat(local.schema_containers.edge, [
@@ -183,7 +187,7 @@ locals {
       cpu              = var.container_sizes.worker.cpu
       memory           = var.container_sizes.worker.memory
       environment      = local.to_env.api_worker
-      secrets          = local.api_secrets
+      secrets          = local.worker_secrets
       mountPoints      = local.ca_mount_ro
       startTimeout     = local.app_start_timeout
       stopTimeout      = var.api_stop_timeout_seconds
@@ -328,8 +332,12 @@ resource "aws_ecs_service" "edge" {
       # Numeric compare on the parsed major.minor: a string compare would order 0.10 before 0.7.
       condition = (
         tonumber(local.image_semver[0]) == 0 && tonumber(local.image_semver[1]) < 7
-      ) || contains(keys(var.optional_secret_arns), "SHEEPIT_ASSIGNMENT_TOKEN_KEYRING")
-      error_message = "image_version 0.7.0 or later requires optional_secret_arns to contain SHEEPIT_ASSIGNMENT_TOKEN_KEYRING: the api task refuses to start without the keyring, and a worker without it cannot read assignment receipts (it is not boot-checked, so only this plan check protects it). Add its secret ARN, then apply."
+      ) || local.keyring_sources >= 1
+      error_message = "image_version 0.7.0 or later requires the assignment-token keyring in one place: secret_arns.assignment_token_keyring (recommended) or optional_secret_arns[\"SHEEPIT_ASSIGNMENT_TOKEN_KEYRING\"]. The api task refuses to start without the keyring, and a worker without it cannot read assignment receipts (it is not boot-checked, so only this plan check protects it). Add its secret ARN, then apply."
+    }
+    precondition {
+      condition     = local.keyring_sources <= 1
+      error_message = "The assignment-token keyring is set in both secret_arns.assignment_token_keyring and optional_secret_arns[\"SHEEPIT_ASSIGNMENT_TOKEN_KEYRING\"]: that is ambiguous. Keep secret_arns.assignment_token_keyring and remove the other."
     }
     precondition {
       condition     = var.maintenance_ack_version == null || var.maintenance_ack_version == var.image_version

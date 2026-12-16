@@ -31,10 +31,16 @@ locals {
   # Any other registry needs no IAM from this role.
   ecr_registry    = try(regex("^([0-9]{12})\\.dkr\\.ecr\\.([a-z0-9-]+)\\.amazonaws\\.com(?:\\.cn)?(/.*)?$", var.image_registry), null)
   ecr_path_prefix = local.ecr_registry == null ? "" : trimprefix(try(coalesce(local.ecr_registry[2], ""), ""), "/")
-  ecr_repository_arns = local.ecr_registry == null ? [] : [
-    for repo in values(local.repositories) :
-    "arn:${local.partition}:ecr:${local.ecr_registry[1]}:${local.ecr_registry[0]}:repository/${join("/", compact([local.ecr_path_prefix, repo]))}"
-  ]
+  # The init-secrets image (init-secrets.tf) is pulled by the same execution role; when it lives in
+  # the install's own private ECR account, its repository joins the pull grant.
+  init_secrets_ecr = var.init_secrets_image == null ? null : try(regex("^([0-9]{12})\\.dkr\\.ecr\\.([a-z0-9-]+)\\.amazonaws\\.com(?:\\.cn)?/([^:@]+)", var.init_secrets_image), null)
+  ecr_repository_arns = concat(
+    local.ecr_registry == null ? [] : [
+      for repo in values(local.repositories) :
+      "arn:${local.partition}:ecr:${local.ecr_registry[1]}:${local.ecr_registry[0]}:repository/${join("/", compact([local.ecr_path_prefix, repo]))}"
+    ],
+    local.init_secrets_ecr == null ? [] : ["arn:${local.partition}:ecr:${local.init_secrets_ecr[1]}:${local.init_secrets_ecr[0]}:repository/${local.init_secrets_ecr[2]}"],
+  )
 
   # Each group is filtered with a `for ... if` so groups of different shapes can be
   # concatenated (a conditional would need both branches to have one type).
@@ -53,7 +59,7 @@ locals {
         Action   = ["ecr:BatchCheckLayerAvailability", "ecr:GetDownloadUrlForLayer", "ecr:BatchGetImage"]
         Resource = local.ecr_repository_arns
       },
-    ] : st if local.ecr_registry != null],
+    ] : st if local.ecr_registry != null || local.init_secrets_ecr != null],
     [
       {
         Sid      = "WriteContainerLogs"

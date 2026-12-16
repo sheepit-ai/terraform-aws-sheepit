@@ -6,7 +6,10 @@
 #     --to <your-registry/path> --out release.env (--installed-version 0.7.0 | --no-installed-version)
 #
 # What it checks, in order, and refuses (exit 1, reason on stderr, --out untouched) on any failure:
-#   1. the signed manifest verifies under a key YOU pinned in --keys (same logic as verify-release.sh);
+#   1. the signed manifest verifies under a key YOU pinned in --keys (same logic as verify-release.sh,
+#      including the optional third column "<kid> <x> restricted": a restricted kid may not sign a major
+#      release or operator actions, and an OLD copy of this script never selects a 3-column line, so it
+#      fails closed on a restricted kid; that is intentional);
 #   2. with --installed-version: the release is strictly newer and lists it in fromSupported (one of the
 #      two flags is required; --no-installed-version is for a first install, nothing to compare to);
 #   3. the sha256 of --tar equals the signed asset of that name;
@@ -127,8 +130,15 @@ verify_jws() {
 		and ((keys | sort) == (["alg","kid","typ"] | sort))' "$work/header.json" >/dev/null 2>&1 ||
 		die "$1 header is not an EdDSA $2 header"
 	kid=$(jq -r .kid "$work/header.json")
-	x=$(awk -v k="$kid" '$1 == k && NF == 2 { print $2; exit }' "$keys")
-	[ -n "$x" ] || die "$1 is signed under kid $kid, which is not in $keys"
+	# "<kid> <x>" is unrestricted; "<kid> <x> restricted" may not sign a major release or operator
+	# actions. Any other shape for this kid refuses, and a duplicate line can only add a restriction.
+	sel=$(awk -v k="$kid" '$1 == k { if (NF == 2) t = "u"; else if (NF == 3 && $3 == "restricted") t = "r"; else { bad = 1; next }
+		if (!n++) x = $2; if (t == "r") r = 1 }
+		END { if (bad) print "bad"; else if (n) print (r ? "r " : "u ") x }' "$keys")
+	[ "$sel" != bad ] || die "$keys has a malformed line for kid $kid (expected \"<kid> <x>\" or \"<kid> <x> restricted\")"
+	[ -n "$sel" ] || die "$1 is signed under kid $kid, which is not in $keys"
+	restricted=${sel%% *}
+	x=${sel#* }
 	b64url_decode "$x" >"$work/key.raw" || die "the pinned key for $kid is not base64url"
 	[ "$(wc -c <"$work/key.raw" | tr -d ' ')" = 32 ] || die "the pinned key for $kid is not 32 bytes"
 	{
@@ -143,6 +153,10 @@ verify_jws() {
 		die "$1 signature does not verify under $kid"
 	b64url_decode "$p" >"$work/payload.json" || die "$1 payload is not base64url"
 	jq -e 'type == "object"' "$work/payload.json" >/dev/null 2>&1 || die "$1 payload is not a JSON object"
+	if [ "$restricted" = r ] && [ "$2" = "sheepit-release-manifest+jws" ]; then
+		jq -e '(.major == false) and (.operatorActions == [])' "$work/payload.json" >/dev/null 2>&1 ||
+			die "$1 is signed under restricted kid $kid, which may not sign a major release or operator actions"
+	fi
 	signing_input_hash=$("$OPENSSL" dgst -sha256 -r "$work/input" | cut -d' ' -f1)
 }
 

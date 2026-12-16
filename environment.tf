@@ -2,7 +2,7 @@
 # Compose runtime contract (compose.byoc.yml in the release bundle), the API's env schema or the
 # image's own Dockerfile ENV; Sheepit's release CI enforces it. Two names are agreed interfaces
 # not yet parsed by the images: SHEEPIT_RUNTIME (the update screen reads it) and
-# SHEEPIT_MAINTENANCE_ACK (read by the migrate entrypoint's ineligible-release refusal, which SHEEPIT_RUNTIME=ecs switches on). Unknown variables are ignored by
+# SHEEPIT_MAINTENANCE_ACK (read by the migrate entrypoint's upgrade gate, which SHEEPIT_RUNTIME=ecs switches on: needed while a pending stage is not additive, a move spans more than one minor, or a release on the way is not zero-downtime). Unknown variables are ignored by
 # the API's env schema, so setting them ahead of the parser is safe.
 
 locals {
@@ -88,7 +88,7 @@ locals {
   })
 
   migrate_environment = merge(
-    # SHEEPIT_RUNTIME=ecs switches on the migrate entrypoint's ineligible-release refusal.
+    # SHEEPIT_RUNTIME=ecs switches on the migrate entrypoint's upgrade gate.
     { SHEEPIT_DISTRIBUTION = "byoc", SHEEPIT_RUNTIME = "ecs" },
     local.extra_ca,
     var.maintenance_ack_version == null ? {} : { SHEEPIT_MAINTENANCE_ACK = var.maintenance_ack_version },
